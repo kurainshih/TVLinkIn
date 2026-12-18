@@ -8,11 +8,12 @@
 | --- | --- |
 | `core/cast-protocol` | 共用協定：mDNS TXT 欄位、控制訊息（長度前綴 + JSON）、媒體封包標頭 |
 | `core/cast-core` | 網路核心：mDNS 廣播與搜尋、控制通道（握手、心跳、逾時）、支援 Range 的 HTTP 影片伺服器 |
-| `core/cast-mirror` | 鏡像用的畫面縮放與轉色（BT.709）、H.264 編碼執行緒（OpenH264）、聲音分包 |
-| `core/cast-ffi` | 給 Android TV 用的 UniFFI 綁定（`CastReceiver` + `ReceiverListener` 回呼） |
+| `core/cast-mirror` | 鏡像用的畫面縮放與轉色（BT.709）、H.264 編碼執行緒（OpenH264）、硬體編碼輸出的 Annex-B 分包、聲音分包 |
+| `core/cast-ffi` | 給 Android 用的 UniFFI 綁定：電視端 `CastReceiver`、手機端 `CastSender` |
 | `tools/cast-cli` | 開發用命令列工具 `lancast`：搜尋裝置、模擬電視、從終端機投射影片、測試鏡像 |
 | `apps/windows-sender` | Windows 發送端（GPUI + gpui-component） |
 | `apps/android-tv-receiver` | Android TV 接收端（Kotlin、Compose for TV、Media3 ExoPlayer） |
+| `apps/android-sender` | Android 手機發送端（Kotlin、Compose、MediaProjection + MediaCodec） |
 
 ## 建置
 
@@ -28,6 +29,7 @@ cargo run -p cast-cli -- scan
 ```sh
 # 終端機 A：模擬一台電視
 cargo run -p cast-cli -- receive --name "測試電視"
+# 想試 PIN 配對就加 --pin，電視端會印出 4 位數 PIN，發送端會要你輸入
 # 終端機 B：把影片投過去，之後可輸入 play / pause / seek 90 / vol 30 / stop / quit
 cargo run -p cast-cli -- cast 影片.mp4 --sub 字幕.srt
 ```
@@ -61,6 +63,15 @@ cd apps/android-tv-receiver
 
 Gradle 會先用 cargo-ndk 編出 `libcast_ffi.so`，再用 uniffi-bindgen 產生 Kotlin 綁定。
 
+### Android 手機發送端
+
+需求同上，手機要 Android 10 以上（擷取播放中的聲音需要 Android 10）：
+
+```sh
+cd apps/android-sender
+./gradlew assembleDebug
+```
+
 ## 第一階段進度
 
 - [x] mDNS 自動發現（`_lancast._tcp`）
@@ -70,7 +81,7 @@ Gradle 會先用 cargo-ndk 編出 `libcast_ffi.so`，再用 uniffi-bindgen 產�
 - [x] Windows 發送端介面：裝置清單（含連線延遲）、拖放或選檔、遙控
 - [x] Android TV 接收端：連線確認視窗、ExoPlayer 播放、回報狀態
 - [x] Windows 系統匣駐留：按關閉鈕縮到系統匣，連線不中斷
-- [ ] PIN 配對與加密（第四階段）
+- [x] PIN 配對（第四階段）
 
 ## 第二階段進度
 
@@ -79,5 +90,21 @@ Gradle 會先用 cargo-ndk 編出 `libcast_ffi.so`，再用 uniffi-bindgen 產�
 - [x] 電腦聲音一起傳（WASAPI loopback，16-bit PCM）
 - [x] H.264 編碼（OpenH264 軟體編碼）
 - [x] Android TV：MediaCodec 低延遲硬體解碼、AudioTrack 播放、返回鍵結束鏡像
-- [ ] 顯示卡硬體編碼（NVENC / Quick Sync / AMF，經 Media Foundation）
-- [ ] HEVC、Opus 聲音壓縮
+- [x] 顯示卡硬體編碼（NVENC / Quick Sync / AMF，經 Media Foundation），不能用時自動改用 OpenH264
+- [x] HEVC（顯示卡與電視都支援時可選）
+- [ ] Opus 聲音壓縮（目前傳 16-bit PCM，區網頻寬足夠）
+
+## 第三階段進度
+
+- [x] Android 手機 App：自動找電視或手動輸入位址
+- [x] MediaProjection 擷取畫面，MediaCodec 硬體編碼（H.264，手機和電視都支援時可選 HEVC），720p / 1080p、30 / 60 FPS
+- [x] 擷取手機正在播放的聲音（AudioPlaybackCapture）
+- [x] 旋轉手機時自動換方向、通知列可以停止投射
+
+## 第四階段進度
+
+- [x] 配對：電視可選「按允許」或「輸入 PIN 碼」，配對後雙方記住 Token，下次直接連
+- [x] 電視設定頁：改設備名稱、換配對方式、移除已配對的設備
+- [x] 斷線重連：心跳逾時或連線中斷時，30 秒內自動重連並接續鏡像
+- [x] 動態碼率：電視回報丟掉的影格，發送端自動調降或回升碼率
+- [x] 影音同步：電視以聲音時鐘決定每張影格的顯示時間

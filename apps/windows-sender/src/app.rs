@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use cast_core::discovery::DiscoveredDevice;
-use cast_protocol::control::{PlaybackAction, PlaybackState};
+use cast_protocol::control::{PlaybackAction, PlaybackState, VideoCodec};
 use gpui::{
     div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, ExternalPaths,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -15,6 +15,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _};
 
 use crate::bridge::{Bridge, Command, Event, MirrorSettings, MirrorStats};
 use crate::capture::{self, SourceId, SourceInfo};
+use crate::hwenc;
 
 /// 解析度選項：名稱與最大寬高（依來源比例縮小，不放大）。
 const RESOLUTIONS: &[(&str, u32, u32)] = &[
@@ -51,6 +52,7 @@ enum MirrorPhase {
         height: u32,
         fps: u32,
         audio: bool,
+        encoder: String,
     },
 }
 
@@ -93,6 +95,13 @@ pub struct SenderApp {
     resolution: usize,
     fps: u32,
     with_audio: bool,
+    /// 想用 HEVC。
+    hevc: bool,
+    /// 優先用顯示卡硬體編碼。
+    hardware: bool,
+    /// 顯示卡的 H.264 / HEVC 編碼器名稱（沒有就是 None）。
+    hw_h264: Option<String>,
+    hw_hevc: Option<String>,
     bitrate: Entity<SliderState>,
     mirror: MirrorPhase,
     mirror_stats: Option<MirrorStats>,
@@ -186,6 +195,10 @@ impl SenderApp {
             resolution: 1,
             fps: 30,
             with_audio: true,
+            hevc: false,
+            hardware: true,
+            hw_h264: hwenc::probe(VideoCodec::H264),
+            hw_hevc: hwenc::probe(VideoCodec::Hevc),
             bitrate,
             mirror: MirrorPhase::Idle,
             mirror_stats: None,
@@ -229,6 +242,8 @@ impl SenderApp {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(cx),
             audio: self.with_audio,
+            hevc: self.hevc && self.hw_hevc.is_some(),
+            hardware: self.hardware,
         }));
     }
 
@@ -301,15 +316,21 @@ impl SenderApp {
                 height,
                 fps,
                 audio,
+                encoder,
+                note,
             } => {
                 self.mirror = MirrorPhase::Running {
                     width,
                     height,
                     fps,
                     audio,
+                    encoder,
                 };
-                self.notice = (self.with_audio && !audio)
-                    .then(|| "畫面已開始鏡像，但無法錄到電腦的聲音".into());
+                let no_audio =
+                    (self.with_audio && !audio).then(|| "無法錄到電腦的聲音".to_string());
+                let notes: Vec<String> = note.into_iter().chain(no_audio).collect();
+                self.notice = (!notes.is_empty())
+                    .then(|| format!("畫面已開始鏡像。{}。", notes.join("；")).into());
                 // 推送影片會被鏡像取代。
                 self.now_playing = None;
             }
@@ -712,9 +733,10 @@ impl SenderApp {
                 height,
                 fps,
                 audio,
+                encoder,
             } => {
                 let mut s = format!(
-                    "鏡像中：{width}×{height} @ {fps} FPS{}",
+                    "鏡像中：{width}×{height} @ {fps} FPS{} · {encoder}",
                     if *audio { "，含聲音" } else { "" }
                 );
                 if let Some(st) = &self.mirror_stats {
@@ -778,11 +800,67 @@ impl SenderApp {
                     }))
             })))
             .child(
-                row("編碼").child(
-                    div()
-                        .text_sm()
-                        .child("H.264（HEVC 與顯示卡硬體編碼之後加入）"),
-                ),
+                row("編碼")
+                    .child(
+                        Button::new("codec-h264")
+                            .label("H.264")
+                            .when(!self.hevc, |b| b.primary())
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hevc = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("codec-hevc")
+                            .label("HEVC（省頻寬）")
+                            .when(self.hevc, |b| b.primary())
+                            .disabled(busy || self.hw_hevc.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hevc = true;
+                                this.hardware = true;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.hw_hevc.is_none(), |el| {
+                        el.child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("這台電腦的顯示卡不支援 HEVC 編碼"),
+                        )
+                    }),
+            )
+            .child(
+                row("編碼器")
+                    .child(
+                        Button::new("enc-hw")
+                            .label("顯示卡優先")
+                            .when(self.hardware, |b| b.primary())
+                            .disabled(busy || (self.hw_h264.is_none() && self.hw_hevc.is_none()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hardware = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("enc-sw")
+                            .label("軟體（OpenH264）")
+                            .when(!self.hardware, |b| b.primary())
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hardware = false;
+                                this.hevc = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_sm().text_color(muted).child(
+                        match (&self.hw_h264, self.hardware) {
+                            (Some(name), true) => name.clone(),
+                            (None, _) => "找不到顯示卡編碼器，會用軟體編碼".to_string(),
+                            (Some(_), false) => "比較吃 CPU，但每台電腦都能用".to_string(),
+                        },
+                    )),
             )
             .child(
                 row("碼率")

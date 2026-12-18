@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,13 +22,14 @@ use cast_core::mirror::MediaSink;
 use cast_mirror::audio::AudioPacketizer;
 use cast_mirror::pipeline::VideoPipeline;
 use cast_mirror::scale::fit_size;
-use cast_mirror::video::VideoConfig;
+use cast_mirror::video::{Encoder, VideoConfig};
 use cast_mirror::Clock;
 use cast_protocol::control::{ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec};
 use cast_protocol::PROTOCOL_VERSION;
 
 use crate::audio::{self, LoopbackAudio};
 use crate::capture::{self, Capture, SourceId};
+use crate::hwenc;
 use crate::store::Store;
 
 /// 斷線後嘗試重連多久（規格書 Phase 4「斷線自動重連」）。
@@ -48,6 +50,10 @@ pub struct MirrorSettings {
     pub bitrate_kbps: u32,
     /// 一併傳送電腦正在播放的聲音。
     pub audio: bool,
+    /// 想用 HEVC（電視和顯示卡都支援時才會用）。
+    pub hevc: bool,
+    /// 優先用顯示卡硬體編碼。
+    pub hardware: bool,
 }
 
 /// 鏡像中的即時數據（每秒一次）。
@@ -123,6 +129,10 @@ pub enum Event {
         height: u32,
         fps: u32,
         audio: bool,
+        /// 實際使用的編碼器，例如「顯示卡編碼（NVIDIA NVENC H.264 Encoder MFT）」。
+        encoder: String,
+        /// 設定沒辦法照辦時的說明（例如 HEVC 改用 H.264）。
+        note: Option<String>,
     },
     MirrorStats(MirrorStats),
     MirrorStopped(String),
@@ -633,6 +643,10 @@ enum MirrorState {
 struct Waiting {
     settings: MirrorSettings,
     config: VideoConfig,
+    encoder: Box<dyn Encoder>,
+    encoder_name: String,
+    note: Option<String>,
+    hw_failed: Arc<AtomicBool>,
     clock: Clock,
     packetizer: Option<AudioPacketizer>,
     since: Instant,
@@ -641,6 +655,8 @@ struct Waiting {
 struct Running {
     settings: MirrorSettings,
     pipeline: Arc<VideoPipeline>,
+    /// 顯示卡 HEVC 編碼中途失敗（沒有軟體備援）。
+    hw_failed: Arc<AtomicBool>,
     bitrate: BitrateController,
     /// 電視回報、還沒算進碼率控制的丟影格數。
     tv_dropped: u64,
@@ -656,7 +672,9 @@ struct Running {
 impl Running {
     /// 需要結束鏡像的原因（來源消失或通道斷了）。
     fn failure(&self) -> Option<&'static str> {
-        if self.capture.as_ref().is_none_or(|c| c.is_finished()) {
+        if self.hw_failed.load(Ordering::Relaxed) {
+            Some("顯示卡的 HEVC 編碼器停止運作，請把編碼改成 H.264 再試一次")
+        } else if self.capture.as_ref().is_none_or(|c| c.is_finished()) {
             Some("鏡像的視窗已經關閉")
         } else if self.sink.is_closed() || self.pipeline.is_closed() {
             Some("傳送畫面的連線中斷")
@@ -758,6 +776,49 @@ impl MirrorState {
     }
 }
 
+/// 選編碼器：想要 HEVC 而且電視、顯示卡都支援才用 HEVC，否則 H.264；
+/// 顯示卡編碼不能用時改用 OpenH264。
+type Picked = (Box<dyn Encoder>, String, VideoCodec, Option<String>);
+
+fn pick_encoder(
+    a: &Active,
+    settings: &MirrorSettings,
+    config: VideoConfig,
+    hw_failed: &Arc<AtomicBool>,
+) -> Result<Picked, String> {
+    let mut note = None;
+    if settings.hevc {
+        let tv_hevc = a
+            .device
+            .txt
+            .codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("hevc"));
+        if !tv_hevc {
+            note = Some("這台電視不支援 HEVC，已改用 H.264".to_string());
+        } else {
+            match hwenc::create(config, VideoCodec::Hevc, true, hw_failed.clone()) {
+                Ok((enc, name)) => return Ok((enc, name, VideoCodec::Hevc, None)),
+                Err(e) => {
+                    tracing::warn!("{e}");
+                    note = Some("這台電腦的顯示卡不支援 HEVC 編碼，已改用 H.264".to_string());
+                }
+            }
+        }
+    }
+    let (enc, name) = hwenc::create(
+        config,
+        VideoCodec::H264,
+        settings.hardware,
+        hw_failed.clone(),
+    )
+    .map_err(|e| format!("無法啟動編碼器：{e}"))?;
+    if settings.hardware && !name.starts_with("顯示卡") && note.is_none() {
+        note = Some("找不到可用的顯示卡編碼器，改用軟體編碼".to_string());
+    }
+    Ok((enc, name, VideoCodec::H264, note))
+}
+
 /// 送出 START_MIRROR（規格書 5.2）。
 fn request_mirror(
     a: &Active,
@@ -790,11 +851,20 @@ fn request_mirror(
     } else {
         None
     };
+    let hw_failed = Arc::new(AtomicBool::new(false));
+    let (encoder, encoder_name, codec, note) = match pick_encoder(a, &settings, config, &hw_failed)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = events.send(Event::MirrorFailed(e));
+            return MirrorState::Idle;
+        }
+    };
     a.handle.send(ControlMessage::StartMirror {
         width,
         height,
         fps: settings.fps,
-        codec: VideoCodec::H264,
+        codec,
         bitrate_bps: u64::from(config.bitrate_bps),
         audio: packetizer.as_ref().map(|p| p.format()),
     });
@@ -802,6 +872,10 @@ fn request_mirror(
     MirrorState::Waiting(Waiting {
         settings,
         config,
+        encoder,
+        encoder_name,
+        note,
+        hw_failed,
         clock,
         packetizer,
         since: Instant::now(),
@@ -813,10 +887,12 @@ async fn start_running(w: Waiting, addr: SocketAddr) -> Result<(Running, Event),
     let sink = MediaSink::connect(addr)
         .await
         .map_err(|e| format!("無法連到電視的媒體埠：{e}"))?;
-    let pipeline = Arc::new(
-        VideoPipeline::start(w.config, sink.clone(), w.clock)
-            .map_err(|e| format!("無法啟動編碼器：{e}"))?,
-    );
+    let pipeline = Arc::new(VideoPipeline::with_encoder(
+        w.config,
+        w.encoder,
+        sink.clone(),
+        w.clock,
+    ));
     let capture = Capture::start(w.settings.source, pipeline.clone(), w.config.fps)?;
     let audio = match w.packetizer {
         Some(p) => match LoopbackAudio::start(p, sink.clone()) {
@@ -834,11 +910,14 @@ async fn start_running(w: Waiting, addr: SocketAddr) -> Result<(Running, Event),
         height: w.config.height,
         fps: w.config.fps,
         audio: audio.is_some(),
+        encoder: w.encoder_name,
+        note: w.note,
     };
     Ok((
         Running {
             settings: w.settings,
             pipeline,
+            hw_failed: w.hw_failed,
             bitrate: BitrateController::new(target, MIN_BITRATE_BPS.min(target)),
             tv_dropped: 0,
             last_sink_dropped: 0,

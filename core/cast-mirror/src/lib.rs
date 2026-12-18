@@ -12,6 +12,7 @@
 //! 編碼目前用 OpenH264（軟體編碼）。規格書要求的硬體編碼（Media Foundation /
 //! NVENC / QSV / AMF）之後以另一個 [`video::Encoder`] 實作加入。
 
+pub mod annexb;
 pub mod audio;
 pub use cast_core::bitrate;
 pub mod pattern;

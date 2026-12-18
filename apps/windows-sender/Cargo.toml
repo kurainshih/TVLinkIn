@@ -34,3 +34,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 # 第二階段：螢幕 / 視窗擷取（Windows Graphics Capture）與系統聲音（WASAPI loopback）。
 windows-capture = "2.0.1"
 cpal = "0.18"
+# 顯示卡硬體編碼（Media Foundation）。
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
