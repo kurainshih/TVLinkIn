@@ -33,10 +33,10 @@ const CONNECTION_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CastError {
-    #[error("network error: {message}")]
-    Network { message: String },
-    #[error("discovery error: {message}")]
-    Discovery { message: String },
+    #[error("network error: {detail}")]
+    Network { detail: String },
+    #[error("discovery error: {detail}")]
+    Discovery { detail: String },
     #[error("receiver already shut down")]
     ShutDown,
 }
@@ -192,7 +192,7 @@ impl CastReceiver {
             };
             Some(
                 Advertiser::start(&txt, control_port).map_err(|e| CastError::Discovery {
-                    message: e.to_string(),
+                    detail: e.to_string(),
                 })?,
             )
         } else {
@@ -298,7 +298,7 @@ impl Drop for CastReceiver {
 
 fn net_err(e: impl std::fmt::Display) -> CastError {
     CastError::Network {
-        message: e.to_string(),
+        detail: e.to_string(),
     }
 }
 
