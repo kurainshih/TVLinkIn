@@ -22,3 +22,9 @@ rfd = "0.18"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 gpui-component = "=1.0.0"
+
+# 系統匣駐留（規格書 4.2）只在 Windows 啟用。
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
