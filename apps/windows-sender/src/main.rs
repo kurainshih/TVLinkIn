@@ -8,10 +8,11 @@
 
 mod app;
 mod bridge;
+mod crash;
 #[cfg(windows)]
 mod tray;
 
-use gpui::{px, size, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions};
+use gpui::{px, size, AppContext as _, Bounds, WindowBounds, WindowOptions};
 
 fn device_name() -> String {
     std::env::var("COMPUTERNAME")
@@ -20,11 +21,9 @@ fn device_name() -> String {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    crash::init_logging();
+    crash::install_panic_hook();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "TVLinkIn 啟動");
 
     let bridge = bridge::start(device_name());
 
@@ -35,13 +34,23 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        cx.open_window(options, move |window, cx| {
+        let open = cx.open_window(options, move |window, cx| {
             #[cfg(windows)]
             tray::install(window, cx);
             let view = cx.new(|cx| app::SenderApp::new(bridge, window, cx));
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = open.await {
+                tracing::error!(error = ?e, "無法開啟視窗");
+                crash::show_error(&format!(
+                    "TVLinkIn 無法開啟視窗：\n{e:#}\n\n紀錄檔：{}",
+                    crash::log_dir().join("tvlinkin.log").display()
+                ));
+                cx.update(|cx| cx.quit());
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
         cx.activate(true);
     });
 }
