@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 cast-core.workspace = true
 cast-protocol.workspace = true
+cast-mirror.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal"] }
 uuid.workspace = true
 clap = { version = "4", features = ["derive"] }

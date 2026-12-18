@@ -1,8 +1,10 @@
 //! TVLinkIn 核心的 UniFFI 介面（規格書 2、4.4）。
 //!
-//! Phase 1 只提供 Android TV 接收端需要的 [`CastReceiver`]：
-//! mDNS 廣播、接受發送端連線、把推流與遙控指令轉給 Kotlin、回報播放進度。
-//! 手機發送端（Phase 3）與鏡像媒體通道（Phase 2）之後再加。
+//! 提供 Android TV 接收端需要的 [`CastReceiver`]：
+//! mDNS 廣播、接受發送端連線、把推流與遙控指令轉給 Kotlin、回報播放進度，
+//! 以及即時鏡像（Phase 2）：收媒體通道的封包，讓 Kotlin 的解碼執行緒用
+//! [`CastReceiver::next_video_frame`] / [`CastReceiver::next_audio_frame`] 取用。
+//! 手機發送端（Phase 3）之後再加。
 //!
 //! 產生 Kotlin 綁定：
 //! ```text
@@ -12,16 +14,23 @@
 //! ```
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cast_core::control::{
     ControlListener, IncomingConnection, SessionConfig, SessionEvent, SessionHandle,
 };
 use cast_core::discovery::Advertiser;
-use cast_protocol::control::{ControlMessage, PeerInfo, PlaybackAction, PlaybackState};
+use cast_core::media::MediaPacket;
+use cast_core::mirror::MirrorListener;
+use cast_protocol::control::{
+    AudioCodec, ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec,
+};
 use cast_protocol::discovery::DeviceTxt;
+use cast_protocol::media::StreamType;
 use cast_protocol::PROTOCOL_VERSION;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -30,6 +39,14 @@ uniffi::setup_scaffolding!();
 
 /// 等待電視端使用者回應連線請求的時間上限。
 const CONNECTION_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
+/// 等發送端連上媒體通道的時間上限。
+const MIRROR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 解碼來不及時最多暫存幾個影像封包（60 fps 約半秒）。
+const VIDEO_QUEUE: usize = 30;
+/// 最多暫存幾個音訊封包（每包 10 ms，約半秒）。
+const AUDIO_QUEUE: usize = 50;
+/// 補關鍵幀要求的最短間隔。
+const IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CastError {
@@ -120,6 +137,31 @@ impl From<PlayerState> for PlaybackState {
     }
 }
 
+/// 鏡像參數（`START_MIRROR`）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MirrorConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// MediaCodec 的 MIME，例如 `video/avc`。
+    pub video_mime: String,
+    pub bitrate_bps: u64,
+    /// 沒有聲音時為 `None`。目前只會是 16-bit PCM。
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u8>,
+}
+
+/// 一個影像或音訊封包。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MediaFrame {
+    /// 影像：Annex-B NAL（含起始碼）；音訊：交錯 16-bit little-endian PCM。
+    pub data: Vec<u8>,
+    pub timestamp_us: u64,
+    pub keyframe: bool,
+    /// SPS/PPS，請用 `BUFFER_FLAG_CODEC_CONFIG` 送進解碼器。
+    pub codec_config: bool,
+}
+
 /// 由 Kotlin 實作的事件回呼。所有方法都在背景執行緒呼叫，
 /// 更新 UI 前請切回主執行緒。
 #[uniffi::export(with_foreign)]
@@ -131,13 +173,29 @@ pub trait ReceiverListener: Send + Sync {
     /// 發送端要求播放影片（交給 Media3 / ExoPlayer）。
     fn on_cast_media(&self, request: CastRequest);
     fn on_remote_command(&self, command: RemoteCommand);
+    /// 發送端開始鏡像。請建立解碼器，並開兩個執行緒分別呼叫
+    /// [`CastReceiver::next_video_frame`] 與 [`CastReceiver::next_audio_frame`]。
+    fn on_mirror_start(&self, config: MirrorConfig);
+    /// 鏡像結束（發送端停止或斷線）。電視端自己呼叫 [`CastReceiver::stop_mirror`] 時不會觸發。
+    fn on_mirror_stop(&self, reason: String);
     fn on_disconnected(&self, reason: String);
+}
+
+/// 一次鏡像的接收端狀態。
+struct MirrorSlot {
+    id: u64,
+    /// 所屬的連線（連線請求編號）。
+    session: u64,
+    video: Arc<Mutex<Receiver<MediaFrame>>>,
+    audio: Arc<Mutex<Receiver<MediaFrame>>>,
+    task: tokio::task::AbortHandle,
 }
 
 struct State {
     pending: HashMap<u64, oneshot::Sender<bool>>,
     /// 目前服務中的發送端（連線請求編號, 把手）。
     active: Option<(u64, SessionHandle)>,
+    mirror: Option<MirrorSlot>,
     advertiser: Option<Advertiser>,
     shutdown: Option<oneshot::Sender<()>>,
 }
@@ -203,6 +261,7 @@ impl CastReceiver {
         let state = Arc::new(Mutex::new(State {
             pending: HashMap::new(),
             active: None,
+            mirror: None,
             advertiser,
             shutdown: Some(stop_tx),
         }));
@@ -252,10 +311,51 @@ impl CastReceiver {
         }
     }
 
-    /// 要求發送端補發關鍵幀（Phase 2 鏡像使用）。
+    /// 要求發送端補發關鍵幀（例如解碼器出錯後重建時）。
     pub fn request_idr(&self) {
         if let Some((_, h)) = &self.lock().active {
             h.send(ControlMessage::RequestIdr);
+        }
+    }
+
+    /// 取下一個影像封包；最多等 `timeout_ms`。逾時或鏡像已結束時回傳 `None`，
+    /// 可用 [`Self::is_mirroring`] 分辨。
+    pub fn next_video_frame(&self, timeout_ms: u32) -> Option<MediaFrame> {
+        let rx = self.lock().mirror.as_ref()?.video.clone();
+        recv(&rx, timeout_ms)
+    }
+
+    /// 取下一個音訊封包；用法同 [`Self::next_video_frame`]。
+    pub fn next_audio_frame(&self, timeout_ms: u32) -> Option<MediaFrame> {
+        let rx = self.lock().mirror.as_ref()?.audio.clone();
+        recv(&rx, timeout_ms)
+    }
+
+    pub fn is_mirroring(&self) -> bool {
+        self.lock().mirror.is_some()
+    }
+
+    /// 請發送端盡快送一張關鍵影格（例如電視端重建解碼器之後）。
+    pub fn request_keyframe(&self) {
+        let st = self.lock();
+        if st.mirror.is_some() {
+            if let Some((_, h)) = &st.active {
+                h.send(ControlMessage::RequestIdr);
+            }
+        }
+    }
+
+    /// 電視端主動結束鏡像（例如使用者按返回鍵），會通知發送端。
+    /// 不會再呼叫 `on_mirror_stop`，由呼叫端自己收尾。
+    pub fn stop_mirror(&self) {
+        let mut st = self.lock();
+        if let Some(slot) = st.mirror.take() {
+            slot.task.abort();
+            if let Some((_, h)) = &st.active {
+                h.send(ControlMessage::StopMirror {
+                    reason: Some("stopped on TV".into()),
+                });
+            }
         }
     }
 
@@ -269,6 +369,9 @@ impl CastReceiver {
     /// 停止監聽與廣播。之後這個物件就不能再用了。
     pub fn shutdown(&self) {
         let mut st = self.lock();
+        if let Some(slot) = st.mirror.take() {
+            slot.task.abort();
+        }
         if let Some((_, h)) = st.active.take() {
             h.close(Some("receiver shutting down".into()));
         }
@@ -296,6 +399,12 @@ impl Drop for CastReceiver {
     }
 }
 
+fn recv(rx: &Mutex<Receiver<MediaFrame>>, timeout_ms: u32) -> Option<MediaFrame> {
+    let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
+    rx.recv_timeout(Duration::from_millis(u64::from(timeout_ms)))
+        .ok()
+}
+
 fn net_err(e: impl std::fmt::Display) -> CastError {
     CastError::Network {
         detail: e.to_string(),
@@ -318,6 +427,7 @@ async fn accept_loop(
     mut stop: oneshot::Receiver<()>,
 ) {
     let next_id = AtomicU64::new(1);
+    let mirror_ids = Arc::new(AtomicU64::new(1));
     loop {
         let incoming = tokio::select! {
             res = control.accept() => match res {
@@ -333,6 +443,8 @@ async fn accept_loop(
 
         let request_id = next_id.fetch_add(1, Ordering::Relaxed);
         let info = sender_info(&incoming);
+        let sender_addr = incoming.peer_addr().ok();
+        let mirror_ids = mirror_ids.clone();
         let (tx, rx) = oneshot::channel();
         state
             .lock()
@@ -404,20 +516,227 @@ async fn accept_loop(
                     SessionEvent::Message(ControlMessage::PlaybackCtrl(action)) => {
                         listener.on_remote_command(action.into())
                     }
+                    SessionEvent::Message(ControlMessage::StartMirror {
+                        width,
+                        height,
+                        fps,
+                        codec,
+                        bitrate_bps,
+                        audio,
+                    }) => {
+                        let config = MirrorConfig {
+                            width,
+                            height,
+                            fps,
+                            video_mime: match codec {
+                                VideoCodec::H264 => "video/avc".into(),
+                                VideoCodec::Hevc => "video/hevc".into(),
+                            },
+                            bitrate_bps,
+                            audio_sample_rate: audio
+                                .filter(|a| a.codec == AudioCodec::PcmS16le)
+                                .map(|a| a.sample_rate),
+                            audio_channels: audio
+                                .filter(|a| a.codec == AudioCodec::PcmS16le)
+                                .map(|a| a.channels),
+                        };
+                        start_mirror(
+                            &state,
+                            &listener,
+                            request_id,
+                            sender_addr,
+                            config,
+                            &mirror_ids,
+                        )
+                        .await;
+                    }
+                    SessionEvent::Message(ControlMessage::StopMirror { reason }) => {
+                        if end_mirror(&state, |m| m.session == request_id) {
+                            listener.on_mirror_stop(reason.unwrap_or_else(|| "stopped".into()));
+                        }
+                    }
                     SessionEvent::Message(other) => {
-                        tracing::debug!(?other, "message not handled in phase 1")
+                        tracing::debug!(?other, "message not handled")
                     }
                     SessionEvent::Closed(reason) => {
+                        let ended = end_mirror(&state, |m| m.session == request_id);
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.active.as_ref().is_some_and(|(id, _)| *id == request_id) {
                             st.active = None;
                         }
                         drop(st);
+                        if ended {
+                            listener.on_mirror_stop("sender disconnected".into());
+                        }
                         listener.on_disconnected(format!("{reason:?}"));
                         break;
                     }
                 }
             }
         });
+    }
+}
+
+/// 結束符合條件的鏡像；有結束任何東西時回傳 `true`。
+fn end_mirror(state: &Mutex<State>, pred: impl Fn(&MirrorSlot) -> bool) -> bool {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.mirror.as_ref().is_some_and(&pred) {
+        if let Some(slot) = st.mirror.take() {
+            slot.task.abort();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// 處理 `START_MIRROR`：開媒體埠、回 `MIRROR_READY`、開始收封包。
+async fn start_mirror(
+    state: &Arc<Mutex<State>>,
+    listener: &Arc<dyn ReceiverListener>,
+    session: u64,
+    sender_addr: Option<SocketAddr>,
+    config: MirrorConfig,
+    ids: &AtomicU64,
+) {
+    // 同一個發送端重新開始時，先結束舊的。
+    if end_mirror(state, |_| true) {
+        listener.on_mirror_stop("restarted".into());
+    }
+    let handle = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.active {
+            Some((id, h)) if *id == session => h.clone(),
+            _ => return,
+        }
+    };
+    let Some(sender_addr) = sender_addr else {
+        handle.send(ControlMessage::StopMirror {
+            reason: Some("unknown sender address".into()),
+        });
+        return;
+    };
+    let media = match MirrorListener::bind()
+        .await
+        .and_then(|l| Ok((l.port()?, l)))
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot open media port");
+            handle.send(ControlMessage::StopMirror {
+                reason: Some(format!("cannot open media port: {e}")),
+            });
+            return;
+        }
+    };
+    let (media_port, media) = media;
+
+    let id = ids.fetch_add(1, Ordering::Relaxed);
+    let (video_tx, video_rx) = mpsc::sync_channel(VIDEO_QUEUE);
+    let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_QUEUE);
+
+    let task_state = state.clone();
+    let task_listener = listener.clone();
+    let task_handle = handle.clone();
+    let task = tokio::spawn(async move {
+        let reason = match media
+            .accept_from(sender_addr.ip(), MIRROR_CONNECT_TIMEOUT)
+            .await
+        {
+            Ok(mut source) => {
+                let mut feeder = Feeder::new(video_tx, audio_tx, task_handle);
+                loop {
+                    match source.next().await {
+                        Ok(Some(p)) => feeder.feed(p),
+                        Ok(None) => break "media channel closed".to_string(),
+                        Err(e) => break format!("media channel error: {e}"),
+                    }
+                }
+            }
+            Err(e) => format!("sender did not connect: {e}"),
+        };
+        tracing::info!(%reason, "mirror ended");
+        if end_mirror(&task_state, |m| m.id == id) {
+            task_listener.on_mirror_stop(reason);
+        }
+    });
+
+    state.lock().unwrap_or_else(|e| e.into_inner()).mirror = Some(MirrorSlot {
+        id,
+        session,
+        video: Arc::new(Mutex::new(video_rx)),
+        audio: Arc::new(Mutex::new(audio_rx)),
+        task: task.abort_handle(),
+    });
+    listener.on_mirror_start(config);
+    handle.send(ControlMessage::MirrorReady { media_port });
+}
+
+/// 把封包分到影像與音訊佇列。解碼跟不上時丟掉影像並要求關鍵幀，
+/// 在關鍵幀到之前的差分幀都丟掉（解了也是花的）。
+struct Feeder {
+    video: SyncSender<MediaFrame>,
+    audio: SyncSender<MediaFrame>,
+    control: SessionHandle,
+    waiting_keyframe: bool,
+    last_idr_request: Option<Instant>,
+}
+
+impl Feeder {
+    fn new(
+        video: SyncSender<MediaFrame>,
+        audio: SyncSender<MediaFrame>,
+        control: SessionHandle,
+    ) -> Self {
+        Self {
+            video,
+            audio,
+            control,
+            waiting_keyframe: false,
+            last_idr_request: None,
+        }
+    }
+
+    fn feed(&mut self, p: MediaPacket) {
+        let frame = MediaFrame {
+            keyframe: p.flags & cast_protocol::media::FLAG_KEYFRAME != 0,
+            codec_config: p.flags & cast_protocol::media::FLAG_CODEC_CONFIG != 0,
+            timestamp_us: p.timestamp_us,
+            data: p.payload,
+        };
+        match p.stream_type {
+            StreamType::Audio => {
+                // 音訊跟不上就丟，不影響畫面。
+                let _ = self.audio.try_send(frame);
+            }
+            StreamType::Video => {
+                if self.waiting_keyframe {
+                    if frame.keyframe || frame.codec_config {
+                        self.waiting_keyframe = false;
+                    } else {
+                        return;
+                    }
+                }
+                match self.video.try_send(frame) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        self.waiting_keyframe = true;
+                        self.request_idr();
+                    }
+                    Err(TrySendError::Disconnected(_)) => {}
+                }
+            }
+        }
+    }
+
+    fn request_idr(&mut self) {
+        if self
+            .last_idr_request
+            .is_some_and(|t| t.elapsed() < IDR_REQUEST_INTERVAL)
+        {
+            return;
+        }
+        self.last_idr_request = Some(Instant::now());
+        self.control.send(ControlMessage::RequestIdr);
     }
 }

@@ -4,6 +4,7 @@ members = [
     "core/cast-protocol",
     "core/cast-core",
     "core/cast-ffi",
+    "core/cast-mirror",
     "tools/cast-cli",
     "apps/windows-sender",
 ]
@@ -12,6 +13,7 @@ default-members = [
     "core/cast-protocol",
     "core/cast-core",
     "core/cast-ffi",
+    "core/cast-mirror",
     "tools/cast-cli",
 ]
 
@@ -22,6 +24,7 @@ edition = "2021"
 [workspace.dependencies]
 cast-protocol = { path = "core/cast-protocol" }
 cast-core = { path = "core/cast-core" }
+cast-mirror = { path = "core/cast-mirror" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

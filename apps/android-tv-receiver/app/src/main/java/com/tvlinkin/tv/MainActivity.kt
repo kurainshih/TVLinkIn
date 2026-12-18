@@ -1,6 +1,8 @@
 package com.tvlinkin.tv
 
 import android.os.Bundle
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -18,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,10 +48,12 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 val state by vm.state.collectAsStateWithLifecycle()
 
-                // 規格書 4.4：播放期間保持螢幕常亮。
+                // 規格書 4.4：播放或鏡像期間保持螢幕常亮。
                 val playing = state.nowPlaying != null
-                LaunchedEffect(playing) {
-                    if (playing) {
+                val mirror = state.mirror
+                val keepOn = playing || mirror != null
+                LaunchedEffect(keepOn) {
+                    if (keepOn) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -55,7 +61,10 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Box(Modifier.fillMaxSize().background(Color.Black)) {
-                    if (playing) {
+                    if (mirror != null) {
+                        MirrorScreen(vm, mirror)
+                        BackHandler { vm.stopMirror() }
+                    } else if (playing) {
                         PlayerScreen(vm)
                         BackHandler { vm.stopPlayback() }
                     } else {
@@ -91,7 +100,7 @@ private fun IdleScreen(state: ReceiverUiState) {
             modifier = Modifier.padding(top = 8.dp),
         )
         Text(
-            text = state.connectedSender?.let { "已連線：$it，等待推送影片" }
+            text = state.connectedSender?.let { "已連線：$it，等待推送影片或鏡像畫面" }
                 ?: "在電腦或手機上開啟 TVLinkIn，選擇這台電視",
             fontSize = 20.sp,
             color = Color.LightGray,
@@ -140,4 +149,41 @@ private fun PlayerScreen(vm: ReceiverViewModel) {
             }
         },
     )
+}
+
+/**
+ * 即時鏡像畫面：依畫面比例置中，上下或左右補黑邊。
+ * Surface 建立後才開始解碼，Surface 消失（例如切到別的 App）就停止解碼。
+ */
+@Composable
+private fun MirrorScreen(vm: ReceiverViewModel, mirror: MirrorInfo) {
+    val ratio = if (mirror.width > 0 && mirror.height > 0) {
+        mirror.width.toFloat() / mirror.height
+    } else {
+        16f / 9f
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        // 每次新的鏡像都換一個 SurfaceView，確保新的播放器拿得到 Surface。
+        key(mirror.session) {
+            AndroidView(
+                modifier = Modifier.aspectRatio(ratio),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        keepScreenOn = true
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                vm.mirrorPlayer?.attach(holder.surface)
+                            }
+
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                vm.mirrorPlayer?.detach()
+                            }
+                        })
+                    }
+                },
+            )
+        }
+    }
 }

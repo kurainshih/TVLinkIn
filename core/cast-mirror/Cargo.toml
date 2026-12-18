@@ -1,0 +1,16 @@
+[package]
+name = "cast-mirror"
+description = "TVLinkIn mirroring pipeline: BGRA scaling, H.264 encoding and audio packetizing"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+cast-core.workspace = true
+cast-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+openh264 = "0.9"
+
+[dev-dependencies]
+tokio.workspace = true

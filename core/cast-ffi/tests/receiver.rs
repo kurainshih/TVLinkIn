@@ -2,11 +2,16 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use cast_core::control::{ControlError, ControlSession, SessionConfig, SessionEvent};
+use cast_core::media::MediaPacket;
+use cast_core::mirror::{MediaSink, SendOutcome};
 use cast_ffi::{
-    CastReceiver, CastRequest, PlayerState, ReceiverConfig, ReceiverListener, RemoteCommand,
-    SenderInfo,
+    CastReceiver, CastRequest, MirrorConfig, PlayerState, ReceiverConfig, ReceiverListener,
+    RemoteCommand, SenderInfo,
 };
-use cast_protocol::control::{ControlMessage, PeerInfo, PlaybackAction, PlaybackState};
+use cast_protocol::control::{
+    AudioCodec, AudioFormat, ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec,
+};
+use cast_protocol::media::{StreamType, FLAG_CODEC_CONFIG, FLAG_KEYFRAME};
 
 #[derive(Debug)]
 #[allow(dead_code)] // 欄位只在失敗訊息中用到
@@ -15,6 +20,8 @@ enum Ev {
     Connected(SenderInfo),
     Cast(CastRequest),
     Command(RemoteCommand),
+    MirrorStart(MirrorConfig),
+    MirrorStop(String),
     Disconnected(String),
 }
 
@@ -36,6 +43,16 @@ impl ReceiverListener for Recorder {
     }
     fn on_remote_command(&self, command: RemoteCommand) {
         self.0.lock().unwrap().send(Ev::Command(command)).unwrap();
+    }
+    fn on_mirror_start(&self, config: MirrorConfig) {
+        self.0
+            .lock()
+            .unwrap()
+            .send(Ev::MirrorStart(config))
+            .unwrap();
+    }
+    fn on_mirror_stop(&self, reason: String) {
+        self.0.lock().unwrap().send(Ev::MirrorStop(reason)).unwrap();
     }
     fn on_disconnected(&self, reason: String) {
         self.0
@@ -179,4 +196,129 @@ fn rejected_sender_gets_error() {
     receiver.respond_connection(id, false);
     let err = rt.block_on(connect).unwrap().err().unwrap();
     assert!(matches!(err, ControlError::Rejected(_)));
+}
+
+/// 建立已接受的連線。
+fn connected(
+    receiver: &CastReceiver,
+    rx: &mpsc::Receiver<Ev>,
+    rt: &tokio::runtime::Runtime,
+) -> ControlSession {
+    let connect = rt.spawn(ControlSession::connect(
+        ("127.0.0.1", receiver.control_port()),
+        sender_peer(),
+        None,
+        SessionConfig::default(),
+    ));
+    let Ev::Request(id, _) = next(rx) else {
+        panic!("expected request")
+    };
+    receiver.respond_connection(id, true);
+    let Ev::Connected(_) = next(rx) else {
+        panic!("expected connected")
+    };
+    rt.block_on(connect).unwrap().unwrap()
+}
+
+fn next_message(rt: &tokio::runtime::Runtime, session: &mut ControlSession) -> ControlMessage {
+    match rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), session.next_event()).await
+        })
+        .expect("control event")
+    {
+        Some(SessionEvent::Message(m)) => m,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn mirror_flow() {
+    let (tx, rx) = mpsc::channel();
+    let receiver = CastReceiver::new(config(), Arc::new(Recorder(Mutex::new(tx)))).unwrap();
+    let rt = sender_runtime();
+    let mut session = connected(&receiver, &rx, &rt);
+    assert!(!receiver.is_mirroring());
+    assert!(receiver.next_video_frame(10).is_none());
+
+    session.send(ControlMessage::StartMirror {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        codec: VideoCodec::H264,
+        bitrate_bps: 8_000_000,
+        audio: Some(AudioFormat {
+            codec: AudioCodec::PcmS16le,
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+    });
+    let Ev::MirrorStart(cfg) = next(&rx) else {
+        panic!("expected mirror start")
+    };
+    assert_eq!(cfg.video_mime, "video/avc");
+    assert_eq!((cfg.width, cfg.height, cfg.fps), (1280, 720, 60));
+    assert_eq!(cfg.audio_sample_rate, Some(48_000));
+    assert!(receiver.is_mirroring());
+
+    let ControlMessage::MirrorReady { media_port } = next_message(&rt, &mut session) else {
+        panic!("expected MIRROR_READY")
+    };
+    let sink = rt
+        .block_on(MediaSink::connect(([127, 0, 0, 1], media_port).into()))
+        .unwrap();
+    let packet = |stream_type, flags, ts, n| MediaPacket {
+        stream_type,
+        flags,
+        timestamp_us: ts,
+        payload: vec![1; n],
+    };
+    assert_eq!(
+        sink.send(packet(StreamType::Video, FLAG_CODEC_CONFIG, 0, 20)),
+        SendOutcome::Queued
+    );
+    sink.send(packet(StreamType::Video, FLAG_KEYFRAME, 0, 5000));
+    sink.send(packet(StreamType::Audio, 0, 10_000, 1920));
+    sink.send(packet(StreamType::Video, 0, 16_666, 800));
+
+    let config_frame = receiver.next_video_frame(5000).expect("config");
+    assert!(config_frame.codec_config && !config_frame.keyframe);
+    let key = receiver.next_video_frame(5000).expect("keyframe");
+    assert!(key.keyframe);
+    assert_eq!(key.data.len(), 5000);
+    let delta = receiver.next_video_frame(5000).expect("delta");
+    assert_eq!(delta.timestamp_us, 16_666);
+    let audio = receiver.next_audio_frame(5000).expect("audio");
+    assert_eq!(audio.data.len(), 1920);
+
+    // 發送端停止 → 電視收到 on_mirror_stop，佇列結束。
+    session.send(ControlMessage::StopMirror { reason: None });
+    assert!(matches!(next(&rx), Ev::MirrorStop(_)));
+    assert!(!receiver.is_mirroring());
+    assert!(receiver.next_video_frame(10).is_none());
+
+    // 再開一次，這次由電視端結束，發送端收到 STOP_MIRROR。
+    session.send(ControlMessage::StartMirror {
+        width: 640,
+        height: 360,
+        fps: 30,
+        codec: VideoCodec::H264,
+        bitrate_bps: 2_000_000,
+        audio: None,
+    });
+    let Ev::MirrorStart(cfg) = next(&rx) else {
+        panic!("expected mirror start")
+    };
+    assert_eq!(cfg.audio_sample_rate, None);
+    assert!(matches!(
+        next_message(&rt, &mut session),
+        ControlMessage::MirrorReady { .. }
+    ));
+    receiver.stop_mirror();
+    assert!(matches!(
+        next_message(&rt, &mut session),
+        ControlMessage::StopMirror { .. }
+    ));
+    assert!(!receiver.is_mirroring());
+    receiver.shutdown();
 }

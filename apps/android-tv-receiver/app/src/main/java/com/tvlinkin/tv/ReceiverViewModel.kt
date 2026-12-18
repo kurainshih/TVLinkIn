@@ -28,6 +28,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.cast_ffi.CastReceiver
 import uniffi.cast_ffi.CastRequest
+import uniffi.cast_ffi.MirrorConfig
 import uniffi.cast_ffi.PlayerState
 import uniffi.cast_ffi.ReceiverConfig
 import uniffi.cast_ffi.ReceiverListener
@@ -42,8 +43,13 @@ data class ReceiverUiState(
     val connectedSender: String? = null,
     val pendingRequest: PendingRequest? = null,
     val nowPlaying: String? = null,
+    /** 即時鏡像中（第二階段）。 */
+    val mirror: MirrorInfo? = null,
     val error: String? = null,
 )
+
+/** 鏡像畫面的大小（解碼器回報後會更新成實際大小）。 */
+data class MirrorInfo(val session: Int, val width: Int, val height: Int, val withAudio: Boolean)
 
 data class PendingRequest(val id: ULong, val senderName: String, val address: String)
 
@@ -70,6 +76,11 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
     }
 
     private var receiver: CastReceiver? = null
+
+    /** 目前的鏡像播放器；只在主執行緒讀寫。 */
+    var mirrorPlayer: MirrorPlayer? = null
+        private set
+    private var mirrorSession = 0
     private val multicastLock: WifiManager.MulticastLock =
         (app.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createMulticastLock("tvlinkin-mdns")
@@ -133,7 +144,14 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
 
     fun disconnect() {
         stopPlayback()
+        endMirror()
         receiver?.disconnect()
+    }
+
+    /** 電視端按返回鍵：結束鏡像並通知電腦。 */
+    fun stopMirror() {
+        receiver?.stopMirror()
+        endMirror()
     }
 
     // ---- ReceiverListener（背景執行緒） ----
@@ -167,10 +185,22 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
         }
     }
 
+    override fun onMirrorStart(config: MirrorConfig) {
+        onMain { beginMirror(config) }
+    }
+
+    override fun onMirrorStop(reason: String) {
+        onMain {
+            Log.i(TAG, "mirror stopped: $reason")
+            endMirror()
+        }
+    }
+
     override fun onDisconnected(reason: String) {
         onMain {
             Log.i(TAG, "sender disconnected: $reason")
             stopPlayback()
+            endMirror()
             _state.update { it.copy(connectedSender = null, pendingRequest = null) }
         }
     }
@@ -202,6 +232,35 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
         _state.update { it.copy(nowPlaying = request.title, error = null) }
     }
 
+    private fun beginMirror(config: MirrorConfig) {
+        val r = receiver ?: return
+        // 鏡像優先：先停掉正在播的影片。
+        if (_state.value.nowPlaying != null) stopPlayback()
+        mirrorPlayer?.release()
+        mirrorPlayer = MirrorPlayer(r, config) { w, h ->
+            onMain { _state.update { s -> s.copy(mirror = s.mirror?.copy(width = w, height = h)) } }
+        }
+        _state.update {
+            it.copy(
+                mirror = MirrorInfo(
+                    ++mirrorSession,
+                    config.width.toInt(),
+                    config.height.toInt(),
+                    withAudio = config.audioSampleRate != null,
+                ),
+                error = null,
+            )
+        }
+    }
+
+    private fun endMirror() {
+        val player = mirrorPlayer ?: return
+        mirrorPlayer = null
+        // release() 會等背景執行緒結束（最多約 100 ms），放到背景做。
+        viewModelScope.launch(Dispatchers.IO) { player.release() }
+        _state.update { it.copy(mirror = null) }
+    }
+
     private fun reportStatus() {
         val r = receiver ?: return
         val state = when {
@@ -226,6 +285,8 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
     }
 
     override fun onCleared() {
+        mirrorPlayer?.release()
+        mirrorPlayer = null
         receiver?.shutdown()
         receiver?.destroy()
         receiver = null

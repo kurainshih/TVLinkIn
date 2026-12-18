@@ -36,6 +36,25 @@ pub enum VideoCodec {
     Hevc,
 }
 
+/// 鏡像音訊的編碼格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    /// 16-bit little-endian 交錯 PCM。區網頻寬足夠（48 kHz 立體聲約 1.5 Mbps），
+    /// 不必編碼、延遲最低，是目前的預設。
+    PcmS16le,
+    /// Opus（規格書 3.3），之後支援。
+    Opus,
+}
+
+/// 鏡像音訊格式。每個音訊封包的負載是一段連續的樣本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFormat {
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
 /// 播放狀態，用於接收端回報進度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -86,18 +105,28 @@ pub enum ControlMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// 開始即時鏡像（Phase 2）。
+    /// 發送端要求開始即時鏡像（Phase 2）。
+    ///
+    /// 接收端準備好解碼器後回 [`ControlMessage::MirrorReady`]，告訴發送端媒體通道的埠號，
+    /// 由發送端主動連過去。這樣電腦端不必開放連入連線，Windows 防火牆不會擋。
     StartMirror {
+        /// 實際編碼的畫面寬高（偶數）。
         width: u32,
         height: u32,
         fps: u32,
         codec: VideoCodec,
         bitrate_bps: u64,
-        /// 媒體通道的 TCP 埠。
-        media_port: u16,
+        /// 沒有音訊時省略。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<AudioFormat>,
     },
-    /// 停止鏡像。
-    StopMirror,
+    /// 接收端已準備好，媒體通道在這個 TCP 埠等待發送端連線。
+    MirrorReady { media_port: u16 },
+    /// 停止鏡像；雙方都可以送。
+    StopMirror {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// 接收端要求補發關鍵幀。
     RequestIdr,
     /// 推送本地影片。
@@ -208,6 +237,26 @@ mod tests {
             serde_json::to_string(&ControlMessage::HeartbeatAck { seq: 7 }).unwrap(),
             r#"{"type":"HEARTBEAT_ACK","seq":7}"#
         );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(r#"{"type":"STOP_MIRROR"}"#).unwrap(),
+            ControlMessage::StopMirror { reason: None }
+        );
+        let start = ControlMessage::StartMirror {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            codec: VideoCodec::H264,
+            bitrate_bps: 6_000_000,
+            audio: Some(AudioFormat {
+                codec: AudioCodec::PcmS16le,
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_string(&start).unwrap(),
+            r#"{"type":"START_MIRROR","width":1280,"height":720,"fps":30,"codec":"h264","bitrate_bps":6000000,"audio":{"codec":"pcm_s16le","sample_rate":48000,"channels":2}}"#
+        );
         let hello = ControlMessage::Hello {
             peer: peer(),
             token: None,
@@ -236,8 +285,14 @@ mod tests {
                 fps: 60,
                 codec: VideoCodec::H264,
                 bitrate_bps: 12_000_000,
-                media_port: 5000,
+                audio: Some(AudioFormat {
+                    codec: AudioCodec::PcmS16le,
+                    sample_rate: 48_000,
+                    channels: 2,
+                }),
             },
+            ControlMessage::MirrorReady { media_port: 5000 },
+            ControlMessage::StopMirror { reason: None },
             ControlMessage::RequestIdr,
             ControlMessage::CastMedia {
                 url: "http://192.168.1.2:8080/media/abc".into(),
