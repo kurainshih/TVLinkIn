@@ -133,12 +133,24 @@ class MirrorService : Service(), MirrorHooks {
         ) == PackageManager.PERMISSION_GRANTED
         val mime = if (options.hevc && CastController.hevcAvailable()) MIME_HEVC else MIME_AVC
         val bitrate = options.bitrateMbps * 1_000_000
+        // Opus 編碼器先建好；建不起來就照舊送 PCM。
+        val opus = if (audioOk && options.opus && CastController.opusAvailable()) {
+            try {
+                OpusEncoder(SAMPLE_RATE, CHANNELS)
+            } catch (e: Exception) {
+                Log.w(TAG, "opus encoder unavailable", e)
+                null
+            }
+        } else {
+            null
+        }
 
         // 先請電視準備好（會阻塞到電視開好媒體通道），再開始編碼，第一張影格就能送到。
         try {
-            CastController.sender().startMirror(request(size, mime, bitrate, audioOk))
+            CastController.sender().startMirror(request(size, mime, bitrate, audioOk, opus != null))
         } catch (e: Exception) {
             Log.w(TAG, "startMirror failed", e)
+            opus?.release()
             stop("電視沒有回應投射要求。")
             return
         }
@@ -146,6 +158,7 @@ class MirrorService : Service(), MirrorHooks {
             Encoder(size, mime, bitrate, options.fps)
         } catch (e: Exception) {
             Log.w(TAG, "encoder failed", e)
+            opus?.release()
             stop("這支手機無法用這個畫質編碼，請把畫質調低再試一次。")
             return
         }
@@ -161,7 +174,7 @@ class MirrorService : Service(), MirrorHooks {
             handler,
         )
         if (audioOk) {
-            audio = AudioPump(p).also { it.start() }
+            audio = AudioPump(p, opus).also { it.start() }
         }
         CastController.setMirroring(true, bitrate.toLong())
         refreshNotification(this)
@@ -174,7 +187,9 @@ class MirrorService : Service(), MirrorHooks {
         val mime = old.mime
         val bitrate = old.bitrate
         try {
-            CastController.sender().startMirror(request(size, mime, bitrate, audio != null))
+            CastController.sender().startMirror(
+                request(size, mime, bitrate, audio != null, audio?.opus != null),
+            )
         } catch (e: Exception) {
             Log.w(TAG, "restart mirror failed", e)
             stop("旋轉畫面後電視沒有回應。")
@@ -192,7 +207,7 @@ class MirrorService : Service(), MirrorHooks {
         old.release()
     }
 
-    private fun request(size: Size, mime: String, bitrate: Int, withAudio: Boolean) = MirrorRequest(
+    private fun request(size: Size, mime: String, bitrate: Int, withAudio: Boolean, opus: Boolean) = MirrorRequest(
         width = size.width.toUInt(),
         height = size.height.toUInt(),
         fps = options.fps.toUInt(),
@@ -200,6 +215,7 @@ class MirrorService : Service(), MirrorHooks {
         bitrateBps = bitrate.toUInt(),
         audioSampleRate = if (withAudio) SAMPLE_RATE.toUInt() else null,
         audioChannels = if (withAudio) CHANNELS.toUByte() else null,
+        audioMime = if (!withAudio) null else if (opus) OpusEncoder.MIME else "audio/raw",
     )
 
     private data class Size(val width: Int, val height: Int)
@@ -392,7 +408,7 @@ class MirrorService : Service(), MirrorHooks {
 
     // ---- 聲音擷取 ----
 
-    private inner class AudioPump(projection: MediaProjection) {
+    private inner class AudioPump(projection: MediaProjection, val opus: OpusEncoder?) {
         private val record: AudioRecord?
         @Volatile private var running = true
         private var worker: Thread? = null
@@ -457,7 +473,14 @@ class MirrorService : Service(), MirrorHooks {
                     ts = anchorUs
                 }
                 frames += CHUNK_FRAMES
-                sender.sendAudio(chunk.copyOf(), ts.coerceAtLeast(0).toULong())
+                val pts = ts.coerceAtLeast(0)
+                if (opus == null) {
+                    sender.sendAudio(chunk.copyOf(), pts.toULong())
+                } else {
+                    for (packet in opus.encode(chunk, pts)) {
+                        sender.sendAudio(packet.data, packet.ptsUs.coerceAtLeast(0).toULong())
+                    }
+                }
             }
         }
 
@@ -472,6 +495,7 @@ class MirrorService : Service(), MirrorHooks {
                 }
                 it.release()
             }
+            opus?.release()
         }
     }
 

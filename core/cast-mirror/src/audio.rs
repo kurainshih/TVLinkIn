@@ -1,4 +1,5 @@
-//! 系統聲音的封包化：浮點或 16-bit 樣本 → 立體聲 16-bit PCM，每 10 ms 一包。
+//! 系統聲音的封包化：浮點或 16-bit 樣本 → 立體聲 16-bit，每 10 ms 一包。
+//! 預設直接送 PCM；裝上 [`ChunkEncoder`]（例如 Opus）就改送壓縮後的資料。
 
 use cast_core::media::MediaPacket;
 use cast_protocol::control::{AudioCodec, AudioFormat};
@@ -11,12 +12,24 @@ pub const CHUNK_MS: u32 = 10;
 /// 輸出聲道數，固定立體聲。
 pub const OUT_CHANNELS: u8 = 2;
 
+/// Opus 能用的取樣率。
+pub const OPUS_SAMPLE_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
+
+/// 把每 10 ms 的立體聲 16-bit 樣本壓成一個封包，例如 Opus。
+pub trait ChunkEncoder: Send {
+    /// 壓縮後的格式。
+    fn codec(&self) -> AudioCodec;
+    /// `pcm` 是一包交錯的立體聲樣本（[`CHUNK_MS`] 長）。出錯時這包丟掉。
+    fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, String>;
+}
+
 /// 把擷取回呼給的樣本切成固定長度的音訊封包。
 pub struct AudioPacketizer {
     sample_rate: u32,
     in_channels: usize,
     chunk_frames: usize,
-    buf: Vec<u8>,
+    buf: Vec<i16>,
+    encoder: Option<Box<dyn ChunkEncoder>>,
     /// 目前緩衝區第一個樣本的時間。
     buf_start_us: Option<u64>,
     clock: Clock,
@@ -29,16 +42,31 @@ impl AudioPacketizer {
             sample_rate,
             in_channels: usize::from(in_channels.max(1)),
             chunk_frames,
-            buf: Vec::with_capacity(chunk_frames * 4 * 2),
+            buf: Vec::with_capacity(chunk_frames * 2),
+            encoder: None,
             buf_start_us: None,
             clock,
         }
     }
 
+    /// 改用 `encoder` 壓縮每一包。
+    pub fn with_encoder(mut self, encoder: Box<dyn ChunkEncoder>) -> Self {
+        self.encoder = Some(encoder);
+        self
+    }
+
+    /// 擷取的取樣率。
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// 送給電視的格式。
     pub fn format(&self) -> AudioFormat {
         AudioFormat {
-            codec: AudioCodec::PcmS16le,
+            codec: self
+                .encoder
+                .as_ref()
+                .map_or(AudioCodec::PcmS16le, |e| e.codec()),
             sample_rate: self.sample_rate,
             channels: OUT_CHANNELS,
         }
@@ -77,16 +105,29 @@ impl AudioPacketizer {
                 1 => (to_i16(frame[0]), to_i16(frame[0])),
                 _ => (to_i16(frame[0]), to_i16(frame[1])),
             };
-            self.buf.extend_from_slice(&l.to_le_bytes());
-            self.buf.extend_from_slice(&r.to_le_bytes());
-            if self.buf.len() == self.chunk_frames * 4 {
-                let payload =
-                    std::mem::replace(&mut self.buf, Vec::with_capacity(self.chunk_frames * 4));
+            self.buf.push(l);
+            self.buf.push(r);
+            if self.buf.len() == self.chunk_frames * 2 {
+                let payload = match self.encoder.as_mut() {
+                    None => self.buf.iter().flat_map(|s| s.to_le_bytes()).collect(),
+                    Some(enc) => match enc.encode(&self.buf) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::debug!("audio encode failed: {e}");
+                            Vec::new()
+                        }
+                    },
+                };
+                self.buf.clear();
+                let timestamp_us = self.buf_start_us.take().unwrap_or(batch_start);
+                if payload.is_empty() {
+                    continue;
+                }
                 // 音訊丟了就丟了，不必補，所以不管結果。
                 let _ = sink.send(MediaPacket {
                     stream_type: StreamType::Audio,
                     flags: 0,
-                    timestamp_us: self.buf_start_us.take().unwrap_or(batch_start),
+                    timestamp_us,
                     payload,
                 });
             }
@@ -144,5 +185,38 @@ mod tests {
         assert_eq!(pkts.len(), 2);
         assert_eq!(&pkts[0].payload[..4], &[100, 0, 100, 0]);
         assert_eq!(&pkts[1].payload[..4], &[0, 0, 1, 0]);
+    }
+
+    /// 把每包縮成「樣本數 + 第一個樣本」，確認編碼器拿到的是整包立體聲。
+    struct Fake;
+    impl ChunkEncoder for Fake {
+        fn codec(&self) -> AudioCodec {
+            AudioCodec::Opus
+        }
+        fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, String> {
+            if pcm[0] < 0 {
+                return Err("bad".into());
+            }
+            let mut out = (pcm.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(&pcm[0].to_le_bytes());
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn encoder_gets_whole_chunks_and_errors_drop_the_chunk() {
+        let sink = Mem::default();
+        let mut p = AudioPacketizer::new(48_000, 2, Clock::start()).with_encoder(Box::new(Fake));
+        assert_eq!(p.format().codec, AudioCodec::Opus);
+        p.push_i16(&vec![7; 960], &sink);
+        p.push_i16(&vec![-1; 960], &sink);
+        p.push_i16(&vec![9; 960], &sink);
+        let pkts = sink.0.lock().unwrap();
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(
+            pkts[0].payload,
+            [960u32.to_le_bytes().as_slice(), &[7, 0]].concat()
+        );
+        assert_eq!(pkts[1].payload[4..], [9, 0]);
     }
 }

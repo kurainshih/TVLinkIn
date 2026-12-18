@@ -25,6 +25,12 @@ rfd = "0.18"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 gpui-component = "=1.0.0"
+# Opus 聲音壓縮（libopus 原始碼由 cmake 編進來）。
+opus = { version = "0.4", optional = true }
+
+[features]
+default = ["opus"]
+opus = ["dep:opus"]
 
 # 系統匣駐留（規格書 4.2）只在 Windows 啟用。
 [target.'cfg(windows)'.dependencies]

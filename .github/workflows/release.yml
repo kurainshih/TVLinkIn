@@ -66,6 +66,34 @@ jobs:
           name: android-tv
           path: dist/*
 
+  android-phone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-ndk --locked
+      - name: Build APK
+        working-directory: apps/android-sender
+        # 測試版用 debug 簽章，下載後可直接側載安裝。
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}"
+          ./gradlew assembleDebug --no-daemon
+          mkdir -p ../../dist
+          cp app/build/outputs/apk/debug/app-debug.apk "../../dist/TVLinkIn-$TAG-android-phone.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-phone
+          path: dist/*
+
   linux-cli:
     runs-on: ubuntu-latest
     steps:
@@ -84,7 +112,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: [windows, android-tv, linux-cli]
+    needs: [windows, android-tv, android-phone, linux-cli]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -96,13 +124,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<'NOTES'
-          第一階段測試版：在區域網路把電腦上的影片投到 Android TV。
+          測試版：在區域網路把電腦或手機的影片、畫面和聲音投到 Android TV。
 
-          - `TVLinkIn-*-windows-x64.exe`：Windows 發送端，直接執行。
-          - `TVLinkIn-*-android-tv.apk`：Android TV 接收端（Android 9 以上），用 debug 簽章，需要側載安裝。
+          - `TVLinkIn-*-windows-x64.exe`：Windows 發送端，直接執行。可推送影片，也可鏡像螢幕或視窗（含聲音）。
+          - `TVLinkIn-*-android-tv.apk`：Android TV 接收端（Android 9 以上）。
+          - `TVLinkIn-*-android-phone.apk`：Android 手機發送端（Android 10 以上），可鏡像手機畫面和聲音。
           - `lancast-*`：開發用命令列工具，可模擬電視或從終端機投射。
 
-          電腦與電視要在同一個網段，第一次連線時電視上會跳出允許視窗。
+          兩個 APK 都用 debug 簽章，需要側載安裝。
+          裝置要在同一個網段。第一次連線時，電視上會跳出允許視窗或 PIN 碼。
           NOTES
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "TVLinkIn $TAG" --notes-file notes.md --prerelease

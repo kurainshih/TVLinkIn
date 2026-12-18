@@ -24,12 +24,15 @@ use cast_mirror::pipeline::VideoPipeline;
 use cast_mirror::scale::fit_size;
 use cast_mirror::video::{Encoder, VideoConfig};
 use cast_mirror::Clock;
-use cast_protocol::control::{ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec};
+use cast_protocol::control::{
+    AudioCodec, ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec,
+};
 use cast_protocol::PROTOCOL_VERSION;
 
 use crate::audio::{self, LoopbackAudio};
 use crate::capture::{self, Capture, SourceId};
 use crate::hwenc;
+use crate::opus_audio;
 use crate::store::Store;
 
 /// 斷線後嘗試重連多久（規格書 Phase 4「斷線自動重連」）。
@@ -54,6 +57,8 @@ pub struct MirrorSettings {
     pub hevc: bool,
     /// 優先用顯示卡硬體編碼。
     pub hardware: bool,
+    /// 聲音用 Opus 壓縮（電視支援時才會用）。
+    pub opus: bool,
 }
 
 /// 鏡像中的即時數據（每秒一次）。
@@ -128,7 +133,8 @@ pub enum Event {
         width: u32,
         height: u32,
         fps: u32,
-        audio: bool,
+        /// 有聲音時是聲音格式（「PCM」或「Opus」）。
+        audio: Option<&'static str>,
         /// 實際使用的編碼器，例如「顯示卡編碼（NVIDIA NVENC H.264 Encoder MFT）」。
         encoder: String,
         /// 設定沒辦法照辦時的說明（例如 HEVC 改用 H.264）。
@@ -819,6 +825,26 @@ fn pick_encoder(
     Ok((enc, name, VideoCodec::H264, note))
 }
 
+/// 改用 Opus 壓縮聲音；電視或取樣率不支援時照舊送 PCM，並回傳說明。
+fn with_opus(a: &Active, p: AudioPacketizer) -> (AudioPacketizer, Option<String>) {
+    let tv_opus = a
+        .device
+        .txt
+        .codecs
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("opus"));
+    if !tv_opus {
+        return (p, Some("這台電視不支援 Opus，聲音改送 PCM".into()));
+    }
+    match opus_audio::create(p.sample_rate()) {
+        Ok(enc) => (p.with_encoder(enc), None),
+        Err(e) => {
+            tracing::warn!("opus unavailable: {e}");
+            (p, Some(format!("{e}，聲音改送 PCM")))
+        }
+    }
+}
+
 /// 送出 START_MIRROR（規格書 5.2）。
 fn request_mirror(
     a: &Active,
@@ -839,9 +865,19 @@ fn request_mirror(
         bitrate_bps: settings.bitrate_kbps.saturating_mul(1000),
     };
     let clock = Clock::start();
+    let mut audio_note = None;
     let packetizer = if settings.audio {
         match audio::probe() {
-            Ok(f) => Some(f.packetizer(clock)),
+            Ok(f) => {
+                let p = f.packetizer(clock);
+                if settings.opus {
+                    let (p, n) = with_opus(a, p);
+                    audio_note = n;
+                    Some(p)
+                } else {
+                    Some(p)
+                }
+            }
             Err(e) => {
                 // 沒有聲音也能鏡像畫面。
                 tracing::warn!("loopback unavailable: {e}");
@@ -859,6 +895,10 @@ fn request_mirror(
             let _ = events.send(Event::MirrorFailed(e));
             return MirrorState::Idle;
         }
+    };
+    let note = match (note, audio_note) {
+        (Some(v), Some(au)) => Some(format!("{v}；{au}")),
+        (v, au) => v.or(au),
     };
     a.handle.send(ControlMessage::StartMirror {
         width,
@@ -894,6 +934,10 @@ async fn start_running(w: Waiting, addr: SocketAddr) -> Result<(Running, Event),
         w.clock,
     ));
     let capture = Capture::start(w.settings.source, pipeline.clone(), w.config.fps)?;
+    let audio_label = w.packetizer.as_ref().map(|p| match p.format().codec {
+        AudioCodec::Opus => "Opus",
+        AudioCodec::PcmS16le => "PCM",
+    });
     let audio = match w.packetizer {
         Some(p) => match LoopbackAudio::start(p, sink.clone()) {
             Ok(a) => Some(a),
@@ -909,7 +953,7 @@ async fn start_running(w: Waiting, addr: SocketAddr) -> Result<(Running, Event),
         width: w.config.width,
         height: w.config.height,
         fps: w.config.fps,
-        audio: audio.is_some(),
+        audio: audio.as_ref().and(audio_label),
         encoder: w.encoder_name,
         note: w.note,
     };

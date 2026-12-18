@@ -113,7 +113,7 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
                 ReceiverConfig(
                     deviceId = settings.deviceId,
                     deviceName = name,
-                    codecs = listOf("h264", "hevc", "aac", "opus"),
+                    codecs = listOf("h264", "hevc", "aac") + (if (OpusDecoder.supported()) listOf("opus") else emptyList()),
                     maxRes = "3840x2160@60",
                     controlPort = 0u,
                     advertise = true,

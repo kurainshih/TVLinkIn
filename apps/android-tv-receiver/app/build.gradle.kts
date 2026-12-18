@@ -19,8 +19,8 @@ android {
         applicationId = "com.tvlinkin.tv"
         minSdk = 28 // 規格書 4.4：Android TV 9.0 以上
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk {
             // 規格書 6：只打包必要 ABI
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

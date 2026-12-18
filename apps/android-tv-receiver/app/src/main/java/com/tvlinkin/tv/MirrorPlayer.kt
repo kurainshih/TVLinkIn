@@ -16,7 +16,7 @@ import uniffi.cast_ffi.MirrorConfig
 /**
  * 即時鏡像播放（規格書 4.4）：
  * - 影像：從 Rust 取 Annex-B 封包，直接餵給 MediaCodec 硬體解碼。
- * - 聲音：16-bit PCM 交給低延遲的 AudioTrack。
+ * - 聲音：16-bit PCM 直接交給低延遲的 AudioTrack；Opus 先用 [OpusDecoder] 解成 PCM。
  * - 影音同步（規格書 Phase 4，±30 ms）：以聲音實際播到的時間點當時鐘，
  *   用 `releaseOutputBuffer(index, renderTimeNs)` 讓每張畫面在對應的聲音播出時才顯示。
  *   沒有聲音時解完立刻顯示，延遲最低。聲音緩衝堆太多時丟掉一些，避免越拖越慢。
@@ -204,7 +204,25 @@ class MirrorPlayer(
 
     // ---- 聲音 ----
 
-    private fun runAudio(sampleRate: Int, channels: Int) {
+    private fun runAudio(rate: Int, channels: Int) {
+        val opus = if (config.audioMime == OpusDecoder.MIME) {
+            try {
+                OpusDecoder(channels)
+            } catch (e: Exception) {
+                Log.w(TAG, "cannot create Opus decoder", e)
+                return
+            }
+        } else {
+            null
+        }
+        try {
+            playAudio(if (opus != null) OpusDecoder.SAMPLE_RATE else rate, channels, opus)
+        } finally {
+            opus?.release()
+        }
+    }
+
+    private fun playAudio(sampleRate: Int, channels: Int, opus: OpusDecoder?) {
         val mask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val minBuffer = AudioTrack.getMinBufferSize(sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
         // 至少 40 ms，避免斷音；再多就是延遲。
@@ -240,15 +258,20 @@ class MirrorPlayer(
             var dropping = false
             while (running) {
                 val frame: MediaFrame = receiver.nextAudioFrame(POLL_MS) ?: continue
-                val played = playedFrames(track, ts)
-                val buffered = framesWritten - played
-                // 緩衝超過上限就丟，降回下限才繼續寫，讓延遲維持在低檔。
-                if (buffered > sampleRate * MAX_AUDIO_BUFFER_MS / 1000) dropping = true
-                if (dropping && buffered <= sampleRate * TARGET_AUDIO_BUFFER_MS / 1000) dropping = false
-                if (dropping) continue
-                track.write(frame.data, 0, frame.data.size, AudioTrack.WRITE_BLOCKING)
-                framesWritten += frame.data.size / bytesPerFrame
-                updateClock(track, ts, frame, bytesPerFrame, sampleRate, framesWritten)
+                // Opus 就算要丟也得先解，解碼器的狀態才會連續。
+                val chunks = opus?.decode(frame.data, frame.timestampUs.toLong())
+                    ?: listOf(OpusDecoder.Pcm(frame.data, frame.timestampUs.toLong()))
+                for (pcm in chunks) {
+                    val played = playedFrames(track, ts)
+                    val buffered = framesWritten - played
+                    // 緩衝超過上限就丟，降回下限才繼續寫，讓延遲維持在低檔。
+                    if (buffered > sampleRate * MAX_AUDIO_BUFFER_MS / 1000) dropping = true
+                    if (dropping && buffered <= sampleRate * TARGET_AUDIO_BUFFER_MS / 1000) dropping = false
+                    if (dropping) continue
+                    track.write(pcm.data, 0, pcm.data.size, AudioTrack.WRITE_BLOCKING)
+                    framesWritten += pcm.data.size / bytesPerFrame
+                    updateClock(track, ts, pcm, bytesPerFrame, sampleRate, framesWritten)
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "audio playback failed", e)
@@ -274,13 +297,13 @@ class MirrorPlayer(
     private fun updateClock(
         track: AudioTrack,
         ts: AudioTimestamp,
-        frame: MediaFrame,
+        pcm: OpusDecoder.Pcm,
         bytesPerFrame: Int,
         sampleRate: Int,
         framesWritten: Long,
     ) {
         val now = System.nanoTime()
-        val endPtsUs = frame.timestampUs.toLong() + frame.data.size / bytesPerFrame * 1_000_000L / sampleRate
+        val endPtsUs = pcm.ptsUs + pcm.data.size / bytesPerFrame * 1_000_000L / sampleRate
         val pending = (framesWritten - playedFrames(track, ts)).coerceAtLeast(0)
         val playingPts = endPtsUs - pending * 1_000_000L / sampleRate
         audioClock = AudioClock(playingPts, now)

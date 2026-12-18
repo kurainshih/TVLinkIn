@@ -41,9 +41,10 @@ pub enum VideoCodec {
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
     /// 16-bit little-endian 交錯 PCM。區網頻寬足夠（48 kHz 立體聲約 1.5 Mbps），
-    /// 不必編碼、延遲最低，是目前的預設。
+    /// 不必編碼、延遲最低，是預設。
     PcmS16le,
-    /// Opus（規格書 3.3），之後支援。
+    /// Opus（規格書 3.3）。每個音訊封包是一個完整的 Opus 封包（不含 Ogg 外框），
+    /// 取樣率只能是 8/12/16/24/48 kHz。只有接收端在 `codecs` 裡宣告 `opus` 時才能用。
     Opus,
 }
 

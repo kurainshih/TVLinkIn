@@ -237,6 +237,7 @@ private fun MirrorOptionsPanel() {
         CastController.settings.options = o
     }
     val hevcOk = remember { CastController.hevcAvailable() }
+    val opusOk = remember { CastController.opusAvailable() }
 
     Text("畫質", fontWeight = FontWeight.SemiBold)
     Choices(listOf(1280 to "720p", 1920 to "1080p"), opts.longSide) { save(opts.copy(longSide = it)) }
@@ -268,6 +269,20 @@ private fun MirrorOptionsPanel() {
             )
         }
         Switch(checked = opts.audio, onCheckedChange = { save(opts.copy(audio = it)) })
+    }
+    if (opts.audio) {
+        Text("聲音格式", fontWeight = FontWeight.SemiBold)
+        Choices(
+            if (opusOk) listOf(false to "PCM（延遲最低）", true to "Opus（省流量）") else listOf(false to "PCM（延遲最低）"),
+            opts.opus && opusOk,
+        ) { save(opts.copy(opus = it)) }
+        if (!opusOk) {
+            Text(
+                "這支手機或這台電視不支援 Opus，聲音會用 PCM。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

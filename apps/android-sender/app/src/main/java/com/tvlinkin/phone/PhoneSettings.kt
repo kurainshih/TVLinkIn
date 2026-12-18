@@ -13,6 +13,8 @@ data class MirrorOptions(
     val bitrateMbps: Int = 6,
     val audio: Boolean = true,
     val hevc: Boolean = false,
+    /** 聲音用 Opus 壓縮（省流量，延遲多一點點）。 */
+    val opus: Boolean = false,
 )
 
 /**
@@ -54,6 +56,7 @@ class PhoneSettings(context: Context) {
             bitrateMbps = prefs.getInt("bitrate_mbps", 6),
             audio = prefs.getBoolean("audio", true),
             hevc = prefs.getBoolean("hevc", false),
+            opus = prefs.getBoolean("opus", false),
         )
         set(value) {
             prefs.edit()
@@ -62,6 +65,7 @@ class PhoneSettings(context: Context) {
                 .putInt("bitrate_mbps", value.bitrateMbps)
                 .putBoolean("audio", value.audio)
                 .putBoolean("hevc", value.hevc)
+                .putBoolean("opus", value.opus)
                 .apply()
         }
 
