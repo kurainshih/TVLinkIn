@@ -5,8 +5,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.net.wifi.WifiManager
-import android.os.Build
-import android.provider.Settings
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,7 +15,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import java.net.Inet4Address
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,11 +26,13 @@ import kotlinx.coroutines.launch
 import uniffi.cast_ffi.CastReceiver
 import uniffi.cast_ffi.CastRequest
 import uniffi.cast_ffi.MirrorConfig
+import uniffi.cast_ffi.PairingMode
 import uniffi.cast_ffi.PlayerState
 import uniffi.cast_ffi.ReceiverConfig
 import uniffi.cast_ffi.ReceiverListener
 import uniffi.cast_ffi.RemoteCommand
 import uniffi.cast_ffi.SenderInfo
+import uniffi.cast_ffi.TrustedSender
 
 /** 電視端畫面狀態。 */
 data class ReceiverUiState(
@@ -42,6 +41,11 @@ data class ReceiverUiState(
     val controlPort: Int = 0,
     val connectedSender: String? = null,
     val pendingRequest: PendingRequest? = null,
+    /** PIN 配對中，畫面上要顯示的 PIN。 */
+    val pinPairing: PinPairing? = null,
+    val pairingMode: PairingMode = PairingMode.CONFIRM,
+    val trustedSenders: List<TrustedSender> = emptyList(),
+    val showSettings: Boolean = false,
     val nowPlaying: String? = null,
     /** 即時鏡像中（第二階段）。 */
     val mirror: MirrorInfo? = null,
@@ -52,6 +56,8 @@ data class ReceiverUiState(
 data class MirrorInfo(val session: Int, val width: Int, val height: Int, val withAudio: Boolean)
 
 data class PendingRequest(val id: ULong, val senderName: String, val address: String)
+
+data class PinPairing(val id: ULong, val senderName: String, val pin: String)
 
 /**
  * 把 Rust 核心（[CastReceiver]）與 Media3 播放器接在一起。
@@ -76,6 +82,7 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
     }
 
     private var receiver: CastReceiver? = null
+    private val settings = TvSettings(app)
 
     /** 目前的鏡像播放器；只在主執行緒讀寫。 */
     var mirrorPlayer: MirrorPlayer? = null
@@ -99,17 +106,19 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
 
     private fun start() {
         val app = getApplication<Application>()
-        val name = deviceName(app)
+        val name = settings.deviceName
         multicastLock.acquire()
         try {
             val r = CastReceiver(
                 ReceiverConfig(
-                    deviceId = deviceId(app),
+                    deviceId = settings.deviceId,
                     deviceName = name,
                     codecs = listOf("h264", "hevc", "aac", "opus"),
                     maxRes = "3840x2160@60",
                     controlPort = 0u,
                     advertise = true,
+                    pairingMode = settings.pairingMode,
+                    trustedSenders = settings.trustedSenders,
                 ),
                 this,
             )
@@ -119,6 +128,9 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
                     deviceName = name,
                     ipAddress = localIpv4(app),
                     controlPort = r.controlPort().toInt(),
+                    pairingMode = settings.pairingMode,
+                    trustedSenders = settings.trustedSenders,
+                    error = null,
                 )
             }
         } catch (e: Exception) {
@@ -133,6 +145,53 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
         val pending = _state.value.pendingRequest ?: return
         _state.update { it.copy(pendingRequest = null) }
         receiver?.respondConnection(pending.id, accept)
+    }
+
+    /** 在電視上取消 PIN 配對。 */
+    fun cancelPinPairing() {
+        val pairing = _state.value.pinPairing ?: return
+        _state.update { it.copy(pinPairing = null) }
+        receiver?.respondConnection(pairing.id, false)
+    }
+
+    // ---- 設定頁 ----
+
+    fun openSettings(open: Boolean) {
+        _state.update { it.copy(showSettings = open) }
+    }
+
+    fun setPairingMode(mode: PairingMode) {
+        settings.pairingMode = mode
+        receiver?.setPairingMode(mode)
+        _state.update { it.copy(pairingMode = mode) }
+    }
+
+    /** 忘記某台發送端：下次要重新按允許或輸入 PIN。 */
+    fun forgetSender(deviceId: String) {
+        settings.removeTrusted(deviceId)
+        syncTrusted()
+    }
+
+    fun forgetAllSenders() {
+        settings.trustedSenders = emptyList()
+        syncTrusted()
+    }
+
+    /** 改名後重新啟動接收服務，讓區網上的名稱跟著更新。 */
+    fun renameDevice(name: String) {
+        settings.deviceName = name
+        if (settings.deviceName == _state.value.deviceName) return
+        disconnect()
+        receiver?.shutdown()
+        receiver?.destroy()
+        receiver = null
+        start()
+    }
+
+    private fun syncTrusted() {
+        val list = settings.trustedSenders
+        receiver?.setTrustedSenders(list)
+        _state.update { it.copy(trustedSenders = list) }
     }
 
     fun stopPlayback() {
@@ -161,6 +220,28 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
             _state.update {
                 it.copy(pendingRequest = PendingRequest(requestId, sender.deviceName, sender.address))
             }
+        }
+    }
+
+    override fun onPinPairing(requestId: ULong, sender: SenderInfo, pin: String) {
+        onMain { _state.update { it.copy(pinPairing = PinPairing(requestId, sender.deviceName, pin)) } }
+    }
+
+    override fun onRequestFinished(requestId: ULong) {
+        onMain {
+            _state.update {
+                it.copy(
+                    pendingRequest = it.pendingRequest?.takeIf { r -> r.id != requestId },
+                    pinPairing = it.pinPairing?.takeIf { p -> p.id != requestId },
+                )
+            }
+        }
+    }
+
+    override fun onPaired(sender: TrustedSender) {
+        onMain {
+            settings.addTrusted(sender)
+            _state.update { it.copy(trustedSenders = settings.trustedSenders) }
         }
     }
 
@@ -304,19 +385,6 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
             url.endsWith(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
             else -> MimeTypes.APPLICATION_SUBRIP
         }
-
-        /** 第一次啟動時產生並保存設備 ID。 */
-        private fun deviceId(context: Context): String {
-            val prefs = context.getSharedPreferences("tvlinkin", Context.MODE_PRIVATE)
-            return prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
-                prefs.edit().putString("device_id", it).apply()
-            }
-        }
-
-        private fun deviceName(context: Context): String =
-            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
-                ?.takeIf { it.isNotBlank() }
-                ?: Build.MODEL
 
         private fun localIpv4(context: Context): String? {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null

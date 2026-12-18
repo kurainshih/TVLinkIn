@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.TVLinkIn" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF111827</item>
+        <item name="android:navigationBarColor">#FF111827</item>
+        <item name="android:windowBackground">#FF111827</item>
+    </style>
+</resources>

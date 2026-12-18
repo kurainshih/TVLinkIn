@@ -57,6 +57,9 @@ enum Cmd {
         /// 鏡像時把收到的 H.264 寫進這個檔案（可用 ffplay 播放）。
         #[arg(long)]
         dump: Option<PathBuf>,
+        /// 模擬電視的 PIN 配對：在終端機顯示 4 位數 PIN，發送端要輸入。
+        #[arg(long)]
+        pin: bool,
     },
     /// 推送本地影片並進入遙控模式。
     Cast {
@@ -108,7 +111,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             port,
             no_mdns,
             dump,
-        } => receive(name, port, no_mdns, dump).await,
+            pin,
+        } => receive(name, port, no_mdns, dump, pin).await,
         Cmd::Cast {
             file,
             sub,
@@ -188,6 +192,7 @@ async fn receive(
     port: u16,
     no_mdns: bool,
     dump: Option<PathBuf>,
+    pin: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let me = local_peer(&name);
     let listener = ControlListener::bind(("0.0.0.0", port), SessionConfig::default()).await?;
@@ -218,6 +223,20 @@ async fn receive(
             incoming.peer().device_name,
             incoming.peer_addr()?
         );
+        let mut incoming = incoming;
+        if pin {
+            let code = cast_core::control::random_pin();
+            println!("請在發送端輸入 PIN：{code}");
+            let outcome = incoming
+                .verify_pin(&code, 3, std::time::Duration::from_secs(60))
+                .await;
+            if !matches!(outcome, Ok(cast_core::control::PinOutcome::Matched)) {
+                println!("PIN 配對失敗：{outcome:?}");
+                let _ = incoming.reject(me.clone(), "wrong PIN").await;
+                continue;
+            }
+            println!("PIN 正確");
+        }
         // 模擬電視的「允許」：測試工具一律接受。
         let session = incoming
             .accept(me.clone(), Some(uuid::Uuid::new_v4().to_string()))
@@ -330,6 +349,31 @@ async fn pick_receiver(to: Option<String>) -> Result<DiscoveredDevice, Box<dyn s
     found.ok_or_else(|| "10 秒內找不到接收端".into())
 }
 
+/// 連線到接收端；電視要求 PIN 時從終端機讀取。
+async fn connect(
+    addr: SocketAddr,
+    me: PeerInfo,
+) -> Result<ControlSession, cast_core::control::ControlError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<cast_core::control::PinRequest>(1);
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            if req.retry {
+                println!("PIN 不對，還可以試 {} 次", req.attempts_left);
+            }
+            println!("請輸入電視上顯示的 4 位數 PIN：");
+            let line = tokio::task::spawn_blocking(|| {
+                let mut s = String::new();
+                std::io::stdin().read_line(&mut s).ok().map(|_| s)
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = req.reply.send(line.map(|l| l.trim().to_string()));
+        }
+    });
+    ControlSession::connect_with_pin(addr, me, None, SessionConfig::default(), Some(tx)).await
+}
+
 async fn cast(
     file: PathBuf,
     sub: Option<PathBuf>,
@@ -339,7 +383,7 @@ async fn cast(
     let addr = resolve_addr(to, addr).await?;
 
     let me = local_peer("lancast CLI");
-    let mut session = ControlSession::connect(addr, me, None, SessionConfig::default()).await?;
+    let mut session = connect(addr, me).await?;
     println!("已連線到「{}」", session.peer().device_name);
 
     let server = MediaServer::start("0.0.0.0:0".parse()?).await?;
@@ -481,13 +525,7 @@ async fn mirror(
     with_audio: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = resolve_addr(to, addr).await?;
-    let mut session = ControlSession::connect(
-        addr,
-        local_peer("lancast CLI"),
-        None,
-        SessionConfig::default(),
-    )
-    .await?;
+    let mut session = connect(addr, local_peer("lancast CLI")).await?;
     println!("已連線到「{}」", session.peer().device_name);
 
     let clock = Clock::start();

@@ -11,6 +11,8 @@ mod audio;
 mod bridge;
 mod capture;
 mod crash;
+mod hwenc;
+mod store;
 #[cfg(windows)]
 mod tray;
 

@@ -91,7 +91,7 @@ pub enum ControlMessage {
     Hello {
         #[serde(flatten)]
         peer: PeerInfo,
-        /// 先前配對取得的 Token（PIN 配對於 Phase 4 實作）。
+        /// 先前配對取得的 Token。接收端認得時直接放行，不必再按允許或輸入 PIN。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
@@ -105,6 +105,17 @@ pub enum ControlMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// 接收端要求輸入電視上顯示的 4 位數 PIN（規格書 3.2）。
+    ///
+    /// 在 HELLO 之後、HELLO_ACK 之前送出；發送端回 [`ControlMessage::PairPin`]。
+    /// 錯誤時會再送一次並把 `retry` 設為 `true`，次數用完就回拒絕的 HELLO_ACK。
+    PairPinRequired {
+        attempts_left: u8,
+        #[serde(default)]
+        retry: bool,
+    },
+    /// 發送端輸入的 PIN。
+    PairPin { pin: String },
     /// 發送端要求開始即時鏡像（Phase 2）。
     ///
     /// 接收端準備好解碼器後回 [`ControlMessage::MirrorReady`]，告訴發送端媒體通道的埠號，
@@ -129,6 +140,8 @@ pub enum ControlMessage {
     },
     /// 接收端要求補發關鍵幀。
     RequestIdr,
+    /// 接收端回報這段時間因為來不及解碼而丟掉的影格數（規格書 3.3 動態降碼率）。
+    MirrorFeedback { dropped_frames: u32 },
     /// 推送本地影片。
     CastMedia {
         url: String,
@@ -256,6 +269,22 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&start).unwrap(),
             r#"{"type":"START_MIRROR","width":1280,"height":720,"fps":30,"codec":"h264","bitrate_bps":6000000,"audio":{"codec":"pcm_s16le","sample_rate":48000,"channels":2}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::PairPinRequired {
+                attempts_left: 3,
+                retry: false
+            })
+            .unwrap(),
+            r#"{"type":"PAIR_PIN_REQUIRED","attempts_left":3,"retry":false}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(r#"{"type":"PAIR_PIN","pin":"0427"}"#).unwrap(),
+            ControlMessage::PairPin { pin: "0427".into() }
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::MirrorFeedback { dropped_frames: 4 }).unwrap(),
+            r#"{"type":"MIRROR_FEEDBACK","dropped_frames":4}"#
         );
         let hello = ControlMessage::Hello {
             peer: peer(),
