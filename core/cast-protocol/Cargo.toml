@@ -1,0 +1,10 @@
+[package]
+name = "cast-protocol"
+description = "TVLinkIn wire formats: control messages, media packet header, discovery TXT records"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
