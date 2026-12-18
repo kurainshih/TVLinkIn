@@ -122,8 +122,13 @@ pub enum ControlMessage {
         duration_ms: Option<u64>,
         volume: u8,
     },
-    /// 心跳。
-    Heartbeat,
+    /// 心跳，每 3 秒一次。帶 `seq` 時對方要回 [`ControlMessage::HeartbeatAck`]，用來量來回延遲。
+    Heartbeat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
+    /// 心跳回應。
+    HeartbeatAck { seq: u64 },
     /// 主動結束連線。
     Bye {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,8 +197,16 @@ mod tests {
             r#"{"type":"PLAYBACK_CTRL","action":"SEEK","position_ms":90000}"#
         );
         assert_eq!(
-            serde_json::to_string(&ControlMessage::Heartbeat).unwrap(),
+            serde_json::to_string(&ControlMessage::Heartbeat { seq: None }).unwrap(),
             r#"{"type":"HEARTBEAT"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(r#"{"type":"HEARTBEAT"}"#).unwrap(),
+            ControlMessage::Heartbeat { seq: None }
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::HeartbeatAck { seq: 7 }).unwrap(),
+            r#"{"type":"HEARTBEAT_ACK","seq":7}"#
         );
         let hello = ControlMessage::Hello {
             peer: peer(),
@@ -240,7 +253,8 @@ mod tests {
                 duration_ms: Some(5000),
                 volume: 40,
             },
-            ControlMessage::Heartbeat,
+            ControlMessage::Heartbeat { seq: Some(3) },
+            ControlMessage::HeartbeatAck { seq: 3 },
             ControlMessage::Bye { reason: None },
         ];
         for msg in msgs {

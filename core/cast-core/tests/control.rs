@@ -198,3 +198,28 @@ async fn handshake_ignores_garbage_connections() {
         .unwrap();
     assert_eq!(got.device_name, "Good");
 }
+
+#[tokio::test]
+async fn heartbeat_measures_round_trip_time() {
+    let listener = ControlListener::bind("127.0.0.1:0", fast()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        listener
+            .accept()
+            .await
+            .unwrap()
+            .accept(peer("TV"), None)
+            .await
+            .unwrap()
+    });
+    let sender = ControlSession::connect(addr, peer("Sender"), None, fast())
+        .await
+        .unwrap();
+    let tv = server.await.unwrap();
+    assert_eq!(sender.handle().rtt_ms(), None);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rtt = sender.handle().rtt_ms().expect("sender measured rtt");
+    assert!(rtt < 100, "loopback rtt {rtt}ms");
+    assert!(tv.handle().rtt_ms().is_some(), "both sides measure");
+}

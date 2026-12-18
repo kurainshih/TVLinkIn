@@ -29,6 +29,7 @@ pub struct SenderApp {
     commands: flume::Sender<Command>,
     devices: Vec<DiscoveredDevice>,
     link: Link,
+    latency_ms: Option<u32>,
     notice: Option<SharedString>,
     video: Option<PathBuf>,
     subtitle: Option<PathBuf>,
@@ -94,6 +95,7 @@ impl SenderApp {
             commands: bridge.commands,
             devices: Vec::new(),
             link: Link::Idle,
+            latency_ms: None,
             notice: None,
             video: None,
             subtitle: None,
@@ -126,8 +128,10 @@ impl SenderApp {
                 self.link = Link::Connecting(name);
                 self.notice = Some("請在電視上按「允許」".into());
             }
+            Event::Latency(ms) => self.latency_ms = ms,
             Event::Connected { name } => {
                 self.link = Link::Connected(name);
+                self.latency_ms = None;
                 self.notice = None;
             }
             Event::ConnectFailed(e) => {
@@ -259,11 +263,16 @@ impl SenderApp {
                     .justify_between()
                     .child(v_flex().child(div().child(d.txt.name.clone())).child(
                         div().text_xs().text_color(muted).child(format!(
-                            "{addr} · {}",
+                            "{addr} · {}{}",
                             if d.txt.max_res.is_empty() {
                                 "-"
                             } else {
                                 &d.txt.max_res
+                            },
+                            if is_current && matches!(self.link, Link::Connected(_)) {
+                                format!(" · {}", latency_label(self.latency_ms))
+                            } else {
+                                String::new()
                             }
                         )),
                     ))
@@ -315,7 +324,9 @@ impl SenderApp {
                     .child(div().text_sm().text_color(muted).child(match &self.link {
                         Link::Idle => "尚未連線".to_string(),
                         Link::Connecting(n) => format!("正在連線「{n}」…"),
-                        Link::Connected(n) => format!("已連線「{n}」"),
+                        Link::Connected(n) => {
+                            format!("已連線「{n}」 · {}", latency_label(self.latency_ms))
+                        }
                     })),
             )
             .when_some(self.notice.clone(), |el, n| {
@@ -456,6 +467,14 @@ fn ext_of(p: &std::path::Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
+/// 連線狀態列的延遲文字。目前碼率要等第二階段的鏡像模式才有。
+fn latency_label(ms: Option<u32>) -> String {
+    match ms {
+        Some(ms) => format!("延遲 {ms} ms"),
+        None => "延遲測量中".into(),
+    }
+}
+
 fn fmt_ms(ms: u64) -> String {
     let s = ms / 1000;
     if s >= 3600 {
@@ -485,6 +504,12 @@ mod tests {
         assert_eq!(fmt_ms(0), "00:00");
         assert_eq!(fmt_ms(61_000), "01:01");
         assert_eq!(fmt_ms(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn latency_label_formats() {
+        assert_eq!(latency_label(Some(12)), "延遲 12 ms");
+        assert_eq!(latency_label(None), "延遲測量中");
     }
 
     #[test]
