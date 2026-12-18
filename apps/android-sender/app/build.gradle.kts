@@ -19,8 +19,8 @@ android {
         applicationId = "com.tvlinkin.phone"
         minSdk = 29 // 規格書 Phase 3：AudioPlaybackCapture 需要 Android 10
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk {
             // 規格書 6：只打包必要 ABI
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

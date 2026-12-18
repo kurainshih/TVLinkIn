@@ -16,6 +16,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _};
 use crate::bridge::{Bridge, Command, Event, MirrorSettings, MirrorStats};
 use crate::capture::{self, SourceId, SourceInfo};
 use crate::hwenc;
+use crate::opus_audio;
 
 /// 解析度選項：名稱與最大寬高（依來源比例縮小，不放大）。
 const RESOLUTIONS: &[(&str, u32, u32)] = &[
@@ -51,7 +52,7 @@ enum MirrorPhase {
         width: u32,
         height: u32,
         fps: u32,
-        audio: bool,
+        audio: Option<&'static str>,
         encoder: String,
     },
 }
@@ -97,6 +98,8 @@ pub struct SenderApp {
     with_audio: bool,
     /// 想用 HEVC。
     hevc: bool,
+    /// 聲音用 Opus 壓縮。
+    opus: bool,
     /// 優先用顯示卡硬體編碼。
     hardware: bool,
     /// 顯示卡的 H.264 / HEVC 編碼器名稱（沒有就是 None）。
@@ -196,6 +199,7 @@ impl SenderApp {
             fps: 30,
             with_audio: true,
             hevc: false,
+            opus: false,
             hardware: true,
             hw_h264: hwenc::probe(VideoCodec::H264),
             hw_hevc: hwenc::probe(VideoCodec::Hevc),
@@ -244,6 +248,7 @@ impl SenderApp {
             audio: self.with_audio,
             hevc: self.hevc && self.hw_hevc.is_some(),
             hardware: self.hardware,
+            opus: self.opus,
         }));
     }
 
@@ -327,7 +332,7 @@ impl SenderApp {
                     encoder,
                 };
                 let no_audio =
-                    (self.with_audio && !audio).then(|| "無法錄到電腦的聲音".to_string());
+                    (self.with_audio && audio.is_none()).then(|| "無法錄到電腦的聲音".to_string());
                 let notes: Vec<String> = note.into_iter().chain(no_audio).collect();
                 self.notice = (!notes.is_empty())
                     .then(|| format!("畫面已開始鏡像。{}。", notes.join("；")).into());
@@ -737,7 +742,9 @@ impl SenderApp {
             } => {
                 let mut s = format!(
                     "鏡像中：{width}×{height} @ {fps} FPS{} · {encoder}",
-                    if *audio { "，含聲音" } else { "" }
+                    audio
+                        .map(|a| format!("，含聲音（{a}）"))
+                        .unwrap_or_default()
                 );
                 if let Some(st) = &self.mirror_stats {
                     s.push_str(&format!(
@@ -882,6 +889,34 @@ impl SenderApp {
                             cx.notify();
                         })),
                 ),
+            )
+            .child(
+                row("聲音格式")
+                    .child(
+                        Button::new("audio-pcm")
+                            .label("PCM（延遲最低）")
+                            .when(!self.opus, |b| b.primary())
+                            .disabled(busy || !self.with_audio)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.opus = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("audio-opus")
+                            .label("Opus（省頻寬）")
+                            .when(self.opus, |b| b.primary())
+                            .disabled(busy || !self.with_audio || !opus_audio::available())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.opus = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_sm().text_color(muted).child(if self.opus {
+                        "約 128 kbps，適合 Wi-Fi 較擠時"
+                    } else {
+                        "約 1.5 Mbps，區網通常沒問題"
+                    })),
             )
             .child(
                 h_flex()

@@ -153,6 +153,12 @@ object CastController : SenderListener {
         }
     }
 
+    /** 手機有 Opus 編碼器、而且電視也說支援時才能選 Opus。 */
+    fun opusAvailable(): Boolean {
+        val tvCodecs = (state.value.link as? Link.Connected)?.codecs ?: return false
+        return tvCodecs.any { it.equals("opus", true) } && OpusEncoder.supported()
+    }
+
     // ---- 給 MirrorService ----
 
     internal fun setMirroring(on: Boolean, bitrateBps: Long = 0) =

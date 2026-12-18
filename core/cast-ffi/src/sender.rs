@@ -64,9 +64,12 @@ pub struct MirrorRequest {
     /// `video/avc` 或 `video/hevc`。
     pub video_mime: String,
     pub bitrate_bps: u32,
-    /// 沒有聲音時為 `None`。聲音是交錯 16-bit PCM。
+    /// 沒有聲音時為 `None`。
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u8>,
+    /// `audio/raw`（交錯 16-bit PCM，預設）或 `audio/opus`（每次 `send_audio` 一個 Opus 封包，
+    /// 電視要宣告支援 `opus`）。
+    pub audio_mime: Option<String>,
 }
 
 /// 由 Kotlin 實作的事件回呼，都在背景執行緒呼叫。
@@ -563,7 +566,10 @@ async fn start_mirror(
     };
     let audio = match (request.audio_sample_rate, request.audio_channels) {
         (Some(sample_rate), Some(channels)) => Some(AudioFormat {
-            codec: AudioCodec::PcmS16le,
+            codec: match request.audio_mime.as_deref() {
+                Some("audio/opus") => AudioCodec::Opus,
+                _ => AudioCodec::PcmS16le,
+            },
             sample_rate,
             channels,
         }),

@@ -182,15 +182,25 @@ pub struct MirrorConfig {
     /// MediaCodec 的 MIME，例如 `video/avc`。
     pub video_mime: String,
     pub bitrate_bps: u64,
-    /// 沒有聲音時為 `None`。目前只會是 16-bit PCM。
+    /// 沒有聲音時為 `None`。
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u8>,
+    /// 音訊的 MediaCodec MIME：`audio/raw`（16-bit PCM）或 `audio/opus`。沒有聲音時為 `None`。
+    pub audio_mime: Option<String>,
+}
+
+/// 音訊編碼對應的 MediaCodec MIME。
+fn audio_mime(codec: AudioCodec) -> &'static str {
+    match codec {
+        AudioCodec::PcmS16le => "audio/raw",
+        AudioCodec::Opus => "audio/opus",
+    }
 }
 
 /// 一個影像或音訊封包。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MediaFrame {
-    /// 影像：Annex-B NAL（含起始碼）；音訊：交錯 16-bit little-endian PCM。
+    /// 影像：Annex-B NAL（含起始碼）；音訊：交錯 16-bit little-endian PCM，或一個 Opus 封包。
     pub data: Vec<u8>,
     pub timestamp_us: u64,
     pub keyframe: bool,
@@ -575,12 +585,9 @@ async fn accept_loop(
                                 VideoCodec::Hevc => "video/hevc".into(),
                             },
                             bitrate_bps,
-                            audio_sample_rate: audio
-                                .filter(|a| a.codec == AudioCodec::PcmS16le)
-                                .map(|a| a.sample_rate),
-                            audio_channels: audio
-                                .filter(|a| a.codec == AudioCodec::PcmS16le)
-                                .map(|a| a.channels),
+                            audio_sample_rate: audio.map(|a| a.sample_rate),
+                            audio_channels: audio.map(|a| a.channels),
+                            audio_mime: audio.map(|a| audio_mime(a.codec).into()),
                         };
                         start_mirror(
                             &state,

@@ -12,6 +12,7 @@ mod bridge;
 mod capture;
 mod crash;
 mod hwenc;
+mod opus_audio;
 mod store;
 #[cfg(windows)]
 mod tray;

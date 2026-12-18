@@ -46,6 +46,9 @@ ffprobe 收到的畫面.h264
 
 ### Windows 發送端
 
+Opus 聲音壓縮會一起編譯 libopus，需要 CMake（Visual Studio 的「C++ 桌面開發」已內含）。
+沒有 CMake 時可加 `--no-default-features` 略過 Opus。
+
 ```sh
 cargo run -p windows-sender --release
 ```
@@ -87,12 +90,12 @@ cd apps/android-sender
 
 - [x] 協定：`START_MIRROR` / `MIRROR_READY` / `STOP_MIRROR` / `REQUEST_IDR`，電腦主動連到電視的媒體埠（不用開 Windows 防火牆）
 - [x] Windows 擷取整個螢幕或單一視窗（Windows Graphics Capture），可選解析度、30/60 FPS、碼率，鏡像中顯示實際 FPS 與碼率
-- [x] 電腦聲音一起傳（WASAPI loopback，16-bit PCM）
+- [x] 電腦聲音一起傳（WASAPI loopback，16-bit PCM 或 Opus）
 - [x] H.264 編碼（OpenH264 軟體編碼）
 - [x] Android TV：MediaCodec 低延遲硬體解碼、AudioTrack 播放、返回鍵結束鏡像
 - [x] 顯示卡硬體編碼（NVENC / Quick Sync / AMF，經 Media Foundation），不能用時自動改用 OpenH264
 - [x] HEVC（顯示卡與電視都支援時可選）
-- [ ] Opus 聲音壓縮（目前傳 16-bit PCM，區網頻寬足夠）
+- [x] Opus 聲音壓縮（可在「聲音格式」選 Opus，約 128 kbps；預設仍是延遲最低的 PCM，電視不支援時自動改回 PCM）
 
 ## 第三階段進度
 
@@ -100,6 +103,7 @@ cd apps/android-sender
 - [x] MediaProjection 擷取畫面，MediaCodec 硬體編碼（H.264，手機和電視都支援時可選 HEVC），720p / 1080p、30 / 60 FPS
 - [x] 擷取手機正在播放的聲音（AudioPlaybackCapture）
 - [x] 旋轉手機時自動換方向、通知列可以停止投射
+- [x] 聲音可選 Opus 壓縮（手機和電視都支援時）
 
 ## 第四階段進度
 

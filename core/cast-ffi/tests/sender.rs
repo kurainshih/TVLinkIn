@@ -133,6 +133,7 @@ fn mirror_request() -> MirrorRequest {
         bitrate_bps: 6_000_000,
         audio_sample_rate: Some(48_000),
         audio_channels: Some(2),
+        audio_mime: Some("audio/opus".into()),
     }
 }
 
@@ -180,6 +181,7 @@ fn phone_pairs_with_pin_and_mirrors() {
     };
     assert_eq!((cfg.width, cfg.height), (1280, 720));
     assert_eq!(cfg.audio_sample_rate, Some(48_000));
+    assert_eq!(cfg.audio_mime.as_deref(), Some("audio/opus"));
 
     assert!(sender.send_video(vec![0, 0, 0, 1, 0x67, 1], 0, false, true));
     assert!(sender.send_video(vec![0, 0, 0, 1, 0x65, 2], 1_000, true, false));

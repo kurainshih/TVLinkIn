@@ -291,6 +291,7 @@ fn mirror_flow() {
     assert_eq!(cfg.video_mime, "video/avc");
     assert_eq!((cfg.width, cfg.height, cfg.fps), (1280, 720, 60));
     assert_eq!(cfg.audio_sample_rate, Some(48_000));
+    assert_eq!(cfg.audio_mime.as_deref(), Some("audio/raw"));
     assert!(receiver.is_mirroring());
 
     let ControlMessage::MirrorReady { media_port } = next_message(&rt, &mut session) else {
@@ -342,6 +343,7 @@ fn mirror_flow() {
         panic!("expected mirror start")
     };
     assert_eq!(cfg.audio_sample_rate, None);
+    assert_eq!(cfg.audio_mime, None);
     assert!(matches!(
         next_message(&rt, &mut session),
         ControlMessage::MirrorReady { .. }
