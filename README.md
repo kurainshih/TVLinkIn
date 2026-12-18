@@ -15,7 +15,7 @@
 
 ## 建置
 
-需要 Rust stable 1.90 以上（GPUI 用到較新的語言功能）。
+需要最新的 Rust stable（GPUI 用到較新的語言功能，舊版會編譯失敗，可用 `rustup update stable` 更新）。
 
 ```sh
 cargo test                 # 協定、核心、FFI 與 CLI（不含 Windows 介面）
