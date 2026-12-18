@@ -45,10 +45,11 @@ jobs:
       - run: cargo install cargo-ndk --locked
       - name: Build APK
         working-directory: apps/android-tv-receiver
-        env:
-          # GitHub 的 ubuntu 機器已預裝 Android SDK 與 NDK。
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: ./gradlew assembleDebug --no-daemon
+        # GitHub 的 ubuntu 機器已預裝 Android SDK 與 NDK。
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}"
+          echo "NDK: $ANDROID_NDK_HOME"
+          ./gradlew assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: tvlinkin-android-tv
