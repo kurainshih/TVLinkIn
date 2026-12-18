@@ -64,20 +64,35 @@ val buildRust by tasks.registering(Exec::class) {
     )
 }
 
+// release 版 .so 會被 strip，UniFFI 的中繼資料也跟著消失，所以綁定改從主機的 debug 版產生
+// （綁定與 CPU 架構無關）。
+val hostLibName = System.getProperty("os.name").lowercase().let { os ->
+    when {
+        os.contains("win") -> "cast_ffi.dll"
+        os.contains("mac") -> "libcast_ffi.dylib"
+        else -> "libcast_ffi.so"
+    }
+}
+
+val buildHostFfi by tasks.registering(Exec::class) {
+    workingDir = rustRoot
+    commandLine("cargo", "build", "-p", "cast-ffi")
+}
+
 val generateUniffiBindings by tasks.registering(Exec::class) {
-    dependsOn(buildRust)
+    dependsOn(buildHostFfi)
     workingDir = rustRoot
     commandLine(
         "cargo", "run", "-p", "cast-ffi", "--features", "bindgen", "--bin", "uniffi-bindgen", "--",
         "generate",
-        "--library", rustJniDir.get().asFile.resolve("arm64-v8a/libcast_ffi.so").absolutePath,
+        "--library", rustRoot.resolve("target/debug/$hostLibName").absolutePath,
         "--language", "kotlin",
         "--no-format",
         "--out-dir", uniffiOutDir.get().asFile.absolutePath,
     )
 }
 
-tasks.named("preBuild") { dependsOn(generateUniffiBindings) }
+tasks.named("preBuild") { dependsOn(buildRust, generateUniffiBindings) }
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
