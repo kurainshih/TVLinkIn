@@ -8,8 +8,9 @@
 | --- | --- |
 | `core/cast-protocol` | 共用協定：mDNS TXT 欄位、控制訊息（長度前綴 + JSON）、媒體封包標頭 |
 | `core/cast-core` | 網路核心：mDNS 廣播與搜尋、控制通道（握手、心跳、逾時）、支援 Range 的 HTTP 影片伺服器 |
+| `core/cast-mirror` | 鏡像用的畫面縮放與轉色（BT.709）、H.264 編碼執行緒（OpenH264）、聲音分包 |
 | `core/cast-ffi` | 給 Android TV 用的 UniFFI 綁定（`CastReceiver` + `ReceiverListener` 回呼） |
-| `tools/cast-cli` | 開發用命令列工具 `lancast`：搜尋裝置、模擬電視、從終端機投射影片 |
+| `tools/cast-cli` | 開發用命令列工具 `lancast`：搜尋裝置、模擬電視、從終端機投射影片、測試鏡像 |
 | `apps/windows-sender` | Windows 發送端（GPUI + gpui-component） |
 | `apps/android-tv-receiver` | Android TV 接收端（Kotlin、Compose for TV、Media3 ExoPlayer） |
 
@@ -29,6 +30,16 @@ cargo run -p cast-cli -- scan
 cargo run -p cast-cli -- receive --name "測試電視"
 # 終端機 B：把影片投過去，之後可輸入 play / pause / seek 90 / vol 30 / stop / quit
 cargo run -p cast-cli -- cast 影片.mp4 --sub 字幕.srt
+```
+
+鏡像也可以不用電視測試：
+
+```sh
+# 終端機 A：模擬電視，把收到的畫面存成 H.264
+cargo run -p cast-cli -- receive --no-mdns --port 47000 --dump 收到的畫面.h264
+# 終端機 B：用測試畫面與 440Hz 測試音鏡像 10 秒
+cargo run --release -p cast-cli -- mirror --addr 127.0.0.1:47000 --secs 10
+ffprobe 收到的畫面.h264
 ```
 
 ### Windows 發送端
@@ -59,5 +70,14 @@ Gradle 會先用 cargo-ndk 編出 `libcast_ffi.so`，再用 uniffi-bindgen 產�
 - [x] Windows 發送端介面：裝置清單（含連線延遲）、拖放或選檔、遙控
 - [x] Android TV 接收端：連線確認視窗、ExoPlayer 播放、回報狀態
 - [x] Windows 系統匣駐留：按關閉鈕縮到系統匣，連線不中斷
-- [ ] 螢幕鏡像與目前碼率顯示（第二階段）
 - [ ] PIN 配對與加密（第四階段）
+
+## 第二階段進度
+
+- [x] 協定：`START_MIRROR` / `MIRROR_READY` / `STOP_MIRROR` / `REQUEST_IDR`，電腦主動連到電視的媒體埠（不用開 Windows 防火牆）
+- [x] Windows 擷取整個螢幕或單一視窗（Windows Graphics Capture），可選解析度、30/60 FPS、碼率，鏡像中顯示實際 FPS 與碼率
+- [x] 電腦聲音一起傳（WASAPI loopback，16-bit PCM）
+- [x] H.264 編碼（OpenH264 軟體編碼）
+- [x] Android TV：MediaCodec 低延遲硬體解碼、AudioTrack 播放、返回鍵結束鏡像
+- [ ] 顯示卡硬體編碼（NVENC / Quick Sync / AMF，經 Media Foundation）
+- [ ] HEVC、Opus 聲音壓縮
