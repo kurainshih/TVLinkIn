@@ -46,6 +46,8 @@ pub enum Event {
         title: String,
     },
     CastFailed(String),
+    /// 與電視之間的來回延遲（每秒更新）。
+    Latency(Option<u32>),
     Status {
         state: PlaybackState,
         position_ms: u64,
@@ -117,6 +119,7 @@ async fn run(
     };
 
     let mut active: Option<Active> = None;
+    let mut latency_tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         tokio::select! {
@@ -160,6 +163,11 @@ async fn run(
                             a.handle.send(ControlMessage::PlaybackCtrl(action));
                         }
                     }
+                }
+            }
+            _ = latency_tick.tick() => {
+                if let Some(a) = &active {
+                    let _ = events.send(Event::Latency(a.handle.rtt_ms()));
                 }
             }
             ev = next_discovery(&mut discovery) => match ev {

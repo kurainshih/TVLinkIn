@@ -16,6 +16,8 @@ use cast_protocol::control::{
     check_frame_len, ControlMessage, FrameError, PeerInfo, HEARTBEAT_INTERVAL_MS,
     HEARTBEAT_TIMEOUT_MS,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc;
@@ -101,7 +103,10 @@ enum Outgoing {
 #[derive(Clone)]
 pub struct SessionHandle {
     tx: mpsc::UnboundedSender<Outgoing>,
+    rtt_ms: Arc<AtomicU32>,
 }
+
+const RTT_UNKNOWN: u32 = u32::MAX;
 
 impl SessionHandle {
     /// 送出訊息；連線已關閉時回傳 `false`。
@@ -116,6 +121,14 @@ impl SessionHandle {
 
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    /// 最近一次心跳量到的來回延遲（毫秒）；還沒量到時回傳 `None`。
+    pub fn rtt_ms(&self) -> Option<u32> {
+        match self.rtt_ms.load(Ordering::Relaxed) {
+            RTT_UNKNOWN => None,
+            v => Some(v),
+        }
     }
 }
 
@@ -170,13 +183,14 @@ impl ControlSession {
         let local_addr = stream.local_addr()?;
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_session(stream, out_rx, ev_tx, config));
+        let rtt_ms = Arc::new(AtomicU32::new(RTT_UNKNOWN));
+        tokio::spawn(run_session(stream, out_rx, ev_tx, config, rtt_ms.clone()));
         Ok(Self {
             peer,
             peer_addr,
             local_addr,
             token,
-            handle: SessionHandle { tx: out_tx },
+            handle: SessionHandle { tx: out_tx, rtt_ms },
             events: ev_rx,
         })
     }
@@ -223,6 +237,7 @@ async fn run_session(
     mut out_rx: mpsc::UnboundedReceiver<Outgoing>,
     ev_tx: mpsc::UnboundedSender<SessionEvent>,
     config: SessionConfig,
+    rtt_ms: Arc<AtomicU32>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
 
@@ -241,12 +256,32 @@ async fn run_session(
     let mut heartbeat = tokio::time::interval(config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_seen = Instant::now();
+    let mut seq: u64 = 0;
+    let mut ping_sent: Option<(u64, Instant)> = None;
 
     let reason = loop {
         let deadline = last_seen + config.heartbeat_timeout;
         tokio::select! {
             incoming = in_rx.recv() => match incoming {
-                Some(Ok(ControlMessage::Heartbeat)) => last_seen = Instant::now(),
+                Some(Ok(ControlMessage::Heartbeat { seq })) => {
+                    last_seen = Instant::now();
+                    if let Some(seq) = seq {
+                        let ack = ControlMessage::HeartbeatAck { seq };
+                        if let Err(e) = write_message(&mut writer, &ack).await {
+                            break CloseReason::Io(e.to_string());
+                        }
+                    }
+                }
+                Some(Ok(ControlMessage::HeartbeatAck { seq })) => {
+                    last_seen = Instant::now();
+                    if let Some((sent_seq, at)) = ping_sent {
+                        if sent_seq == seq {
+                            let ms = at.elapsed().as_millis().min(u128::from(RTT_UNKNOWN - 1)) as u32;
+                            rtt_ms.store(ms, Ordering::Relaxed);
+                            ping_sent = None;
+                        }
+                    }
+                }
                 Some(Ok(ControlMessage::Bye { reason })) => break CloseReason::PeerBye(reason),
                 Some(Ok(msg)) => {
                     last_seen = Instant::now();
@@ -271,7 +306,10 @@ async fn run_session(
                 }
             },
             _ = heartbeat.tick() => {
-                if let Err(e) = write_message(&mut writer, &ControlMessage::Heartbeat).await {
+                seq += 1;
+                ping_sent = Some((seq, Instant::now()));
+                let msg = ControlMessage::Heartbeat { seq: Some(seq) };
+                if let Err(e) = write_message(&mut writer, &msg).await {
                     break CloseReason::Io(e.to_string());
                 }
             }
