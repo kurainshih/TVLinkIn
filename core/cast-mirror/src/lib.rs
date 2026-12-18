@@ -5,6 +5,7 @@
 //! - [`scale`]：BGRA 畫面縮放並轉成 I420（等比縮放、上下或左右補黑邊）。
 //! - [`video`]：H.264 編碼，把 SPS/PPS 拆成獨立的「編碼設定」封包。
 //! - [`pipeline`]：編碼執行緒，只處理最新一幀、依 FPS 限速、收到要求就補關鍵幀。
+//! - [`bitrate`]：依丟包情況動態調整碼率。
 //! - [`audio`]：把擷取到的浮點樣本轉成 16-bit PCM，切成 10 ms 一包。
 //! - [`pattern`]：測試畫面，給命令列工具與測試用。
 //!
@@ -12,6 +13,7 @@
 //! NVENC / QSV / AMF）之後以另一個 [`video::Encoder`] 實作加入。
 
 pub mod audio;
+pub use cast_core::bitrate;
 pub mod pattern;
 pub mod pipeline;
 pub mod scale;

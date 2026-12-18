@@ -5,8 +5,8 @@ use cast_core::control::{ControlError, ControlSession, SessionConfig, SessionEve
 use cast_core::media::MediaPacket;
 use cast_core::mirror::{MediaSink, SendOutcome};
 use cast_ffi::{
-    CastReceiver, CastRequest, MirrorConfig, PlayerState, ReceiverConfig, ReceiverListener,
-    RemoteCommand, SenderInfo,
+    CastReceiver, CastRequest, MirrorConfig, PairingMode, PlayerState, ReceiverConfig,
+    ReceiverListener, RemoteCommand, SenderInfo, TrustedSender,
 };
 use cast_protocol::control::{
     AudioCodec, AudioFormat, ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec,
@@ -23,6 +23,9 @@ enum Ev {
     MirrorStart(MirrorConfig),
     MirrorStop(String),
     Disconnected(String),
+    Pin(u64, String),
+    Finished(u64),
+    Paired(TrustedSender),
 }
 
 struct Recorder(Mutex<mpsc::Sender<Ev>>);
@@ -54,6 +57,23 @@ impl ReceiverListener for Recorder {
     fn on_mirror_stop(&self, reason: String) {
         self.0.lock().unwrap().send(Ev::MirrorStop(reason)).unwrap();
     }
+    fn on_pin_pairing(&self, request_id: u64, _sender: SenderInfo, pin: String) {
+        self.0
+            .lock()
+            .unwrap()
+            .send(Ev::Pin(request_id, pin))
+            .unwrap();
+    }
+    fn on_request_finished(&self, request_id: u64) {
+        self.0
+            .lock()
+            .unwrap()
+            .send(Ev::Finished(request_id))
+            .unwrap();
+    }
+    fn on_paired(&self, sender: TrustedSender) {
+        self.0.lock().unwrap().send(Ev::Paired(sender)).unwrap();
+    }
     fn on_disconnected(&self, reason: String) {
         self.0
             .lock()
@@ -71,6 +91,8 @@ fn config() -> ReceiverConfig {
         max_res: "3840x2160@60".into(),
         control_port: 0,
         advertise: false,
+        pairing_mode: PairingMode::Confirm,
+        trusted_senders: vec![],
     }
 }
 
@@ -84,7 +106,17 @@ fn sender_peer() -> PeerInfo {
     }
 }
 
+/// 下一個事件；略過配對收尾的事件（另有測試專門檢查）。
 fn next(rx: &mpsc::Receiver<Ev>) -> Ev {
+    loop {
+        match next_any(rx) {
+            Ev::Finished(_) | Ev::Paired(_) => continue,
+            ev => return ev,
+        }
+    }
+}
+
+fn next_any(rx: &mpsc::Receiver<Ev>) -> Ev {
     rx.recv_timeout(Duration::from_secs(5))
         .expect("listener event")
 }
@@ -321,4 +353,148 @@ fn mirror_flow() {
     ));
     assert!(!receiver.is_mirroring());
     receiver.shutdown();
+}
+
+#[test]
+fn pin_pairing_and_trusted_token() {
+    let (tx, rx) = mpsc::channel();
+    let mut cfg = config();
+    cfg.pairing_mode = PairingMode::Pin;
+    let receiver = CastReceiver::new(cfg, Arc::new(Recorder(Mutex::new(tx)))).unwrap();
+    let port = receiver.control_port();
+    let rt = sender_runtime();
+
+    // 第一次：電視顯示 PIN，發送端先輸錯一次再輸對。
+    let (pin_tx, mut pin_rx) = tokio::sync::mpsc::channel(1);
+    let connect = rt.spawn(ControlSession::connect_with_pin(
+        ("127.0.0.1", port),
+        sender_peer(),
+        None,
+        SessionConfig::default(),
+        Some(pin_tx),
+    ));
+    let Ev::Pin(id, pin) = next_any(&rx) else {
+        panic!("expected PIN")
+    };
+    let answer = rt.spawn(async move {
+        let first: cast_core::control::PinRequest = pin_rx.recv().await.unwrap();
+        first.reply.send(Some("abcd".into())).unwrap();
+        let second = pin_rx.recv().await.unwrap();
+        assert!(second.retry);
+        second.reply.send(Some(pin)).unwrap();
+    });
+    let Ev::Finished(done) = next_any(&rx) else {
+        panic!("expected finished")
+    };
+    assert_eq!(done, id);
+    let Ev::Paired(trusted) = next_any(&rx) else {
+        panic!("expected paired")
+    };
+    assert_eq!(trusted.device_id, "pc-1");
+    let Ev::Connected(_) = next_any(&rx) else {
+        panic!("expected connected")
+    };
+    rt.block_on(answer).unwrap();
+    let session = rt.block_on(connect).unwrap().unwrap();
+    let token = session.token().unwrap().to_string();
+    assert_eq!(token, trusted.token);
+    drop(session);
+    let Ev::Disconnected(_) = next_any(&rx) else {
+        panic!("expected disconnected")
+    };
+
+    // 第二次帶著 Token：不用再輸入 PIN。
+    let session = rt
+        .block_on(ControlSession::connect(
+            ("127.0.0.1", port),
+            sender_peer(),
+            Some(token.clone()),
+            SessionConfig::default(),
+        ))
+        .unwrap();
+    assert_eq!(session.token(), Some(token.as_str()));
+    let Ev::Connected(_) = next_any(&rx) else {
+        panic!("expected connected without PIN")
+    };
+    drop(session);
+    let Ev::Disconnected(_) = next_any(&rx) else {
+        panic!("expected disconnected")
+    };
+
+    // 清除信任清單後，舊 Token 不再有效；電視上取消就會被拒絕。
+    receiver.set_trusted_senders(vec![]);
+    let connect = rt.spawn(ControlSession::connect(
+        ("127.0.0.1", port),
+        sender_peer(),
+        Some(token),
+        SessionConfig::default(),
+    ));
+    let Ev::Pin(id, _) = next_any(&rx) else {
+        panic!("expected PIN again")
+    };
+    receiver.respond_connection(id, false);
+    let err = rt.block_on(connect).unwrap().err().unwrap();
+    // 沒有輸入方式的發送端會先停在 PIN；電視取消後連線被關閉。
+    assert!(
+        matches!(err, ControlError::PinRequired | ControlError::Rejected(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn receiver_reports_dropped_frames() {
+    let (tx, rx) = mpsc::channel();
+    let receiver = CastReceiver::new(config(), Arc::new(Recorder(Mutex::new(tx)))).unwrap();
+    let rt = sender_runtime();
+    let mut session = connected(&receiver, &rx, &rt);
+    session.send(ControlMessage::StartMirror {
+        width: 64,
+        height: 64,
+        fps: 30,
+        codec: VideoCodec::H264,
+        bitrate_bps: 1_000_000,
+        audio: None,
+    });
+    let Ev::MirrorStart(_) = next(&rx) else {
+        panic!("expected mirror start")
+    };
+    let ControlMessage::MirrorReady { media_port } = next_message(&rt, &mut session) else {
+        panic!("expected MIRROR_READY")
+    };
+    let sink = rt
+        .block_on(MediaSink::connect(
+            format!("127.0.0.1:{media_port}").parse().unwrap(),
+        ))
+        .unwrap();
+    // 電視端不取影格：佇列塞滿後開始丟，並要求關鍵幀與回報丟影格。
+    let mut saw_idr = false;
+    let mut saw_feedback = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut ts = 0;
+    while !(saw_idr && saw_feedback) && std::time::Instant::now() < deadline {
+        for _ in 0..10 {
+            ts += 33_000;
+            let _ = sink.send(MediaPacket {
+                stream_type: StreamType::Video,
+                flags: 0,
+                timestamp_us: ts,
+                payload: vec![0, 0, 0, 1, 0x41, 1, 2, 3],
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        while let Ok(Some(SessionEvent::Message(m))) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(10), session.next_event()).await
+        }) {
+            match m {
+                ControlMessage::RequestIdr => saw_idr = true,
+                ControlMessage::MirrorFeedback { dropped_frames } => {
+                    assert!(dropped_frames > 0);
+                    saw_feedback = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_idr && saw_feedback);
+    drop(receiver);
 }

@@ -2,7 +2,8 @@
 //!
 //! TCP（`TCP_NODELAY`）+ 長度前綴 JSON。連線建立後：
 //!
-//! 1. 發送端送 `HELLO`，接收端回 `HELLO_ACK`（可拒絕，供日後 PIN / 允許確認框使用）。
+//! 1. 發送端送 `HELLO`，接收端回 `HELLO_ACK`。接收端可以先在電視上按「允許 / 拒絕」，
+//!    或用 `PAIR_PIN_REQUIRED` / `PAIR_PIN` 要求輸入電視上的 4 位數 PIN（規格書 3.2）。
 //! 2. 雙方每 3 秒送一次 `HEARTBEAT`，10 秒沒收到任何訊息即判定斷線。
 //!
 //! 連線建立後由背景任務負責讀寫與心跳，使用者透過 [`ControlSession`]
@@ -35,6 +36,44 @@ pub enum ControlError {
     UnexpectedMessage(Box<ControlMessage>),
     #[error("connection rejected by receiver: {0}")]
     Rejected(String),
+    /// 接收端要求 PIN，但呼叫端沒有提供輸入方式，或使用者取消輸入。
+    #[error("receiver requires a PIN")]
+    PinRequired,
+}
+
+/// 接收端要求輸入 PIN 時，發送端收到的請求。用 `reply` 回傳使用者輸入的 PIN，
+/// 回 `None`（或丟掉 `reply`）表示取消。
+#[derive(Debug)]
+pub struct PinRequest {
+    pub attempts_left: u8,
+    /// 上一次輸入錯誤。
+    pub retry: bool,
+    pub reply: tokio::sync::oneshot::Sender<Option<String>>,
+}
+
+/// [`IncomingConnection::verify_pin`] 的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinOutcome {
+    Matched,
+    /// 次數用完或發送端取消。
+    Failed,
+    /// 等太久沒輸入。
+    TimedOut,
+}
+
+/// 產生 4 位數 PIN。
+pub fn random_pin() -> String {
+    let n = uuid::Uuid::new_v4().as_u128() % 10_000;
+    format!("{n:04}")
+}
+
+/// 用固定時間比對字串，避免以回應時間猜 PIN 或 Token。
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// 時間參數；預設值即規格書數值，測試可縮短。
@@ -108,6 +147,9 @@ pub struct SessionHandle {
 
 const RTT_UNKNOWN: u32 = u32::MAX;
 
+/// 發送端等接收端回覆 HELLO 的時間上限：電視上可能有人正在按「允許」或看 PIN。
+pub const PAIRING_WAIT: Duration = Duration::from_secs(90);
+
 impl SessionHandle {
     /// 送出訊息；連線已關閉時回傳 `false`。
     pub fn send(&self, msg: ControlMessage) -> bool {
@@ -143,34 +185,78 @@ pub struct ControlSession {
 }
 
 impl ControlSession {
-    /// 發送端：連線到接收端並完成 HELLO 交握。
+    /// 發送端：連線到接收端並完成 HELLO 交握。接收端要求 PIN 時回傳
+    /// [`ControlError::PinRequired`]；要支援 PIN 請用 [`Self::connect_with_pin`]。
     pub async fn connect(
         addr: impl ToSocketAddrs,
         local: PeerInfo,
         token: Option<String>,
         config: SessionConfig,
     ) -> Result<Self, ControlError> {
-        let fut = async {
-            let mut stream = TcpStream::connect(addr).await?;
-            stream.set_nodelay(true)?;
-            write_message(&mut stream, &ControlMessage::Hello { peer: local, token }).await?;
-            match read_message(&mut stream).await? {
+        Self::connect_with_pin(addr, local, token, config, None).await
+    }
+
+    /// 同 [`Self::connect`]，接收端要求 PIN 時透過 `pin_prompt` 詢問使用者。
+    ///
+    /// 等使用者輸入的時間不算在 `handshake_timeout` 裡。
+    pub async fn connect_with_pin(
+        addr: impl ToSocketAddrs,
+        local: PeerInfo,
+        token: Option<String>,
+        config: SessionConfig,
+        pin_prompt: Option<mpsc::Sender<PinRequest>>,
+    ) -> Result<Self, ControlError> {
+        let wait = config.handshake_timeout;
+        let mut stream = timeout(wait, TcpStream::connect(addr))
+            .await
+            .map_err(|_| ControlError::HandshakeTimeout)??;
+        stream.set_nodelay(true)?;
+        timeout(
+            wait,
+            write_message(&mut stream, &ControlMessage::Hello { peer: local, token }),
+        )
+        .await
+        .map_err(|_| ControlError::HandshakeTimeout)??;
+        // 接收端可能在等電視上的人按「允許」或輸入 PIN，所以讀回覆的時間放寬。
+        let reply_wait = wait.max(PAIRING_WAIT);
+        loop {
+            let msg = timeout(reply_wait, read_message(&mut stream))
+                .await
+                .map_err(|_| ControlError::HandshakeTimeout)??;
+            match msg {
                 ControlMessage::HelloAck {
                     peer,
                     accepted: true,
                     token,
                     ..
-                } => Ok((stream, peer, token)),
-                ControlMessage::HelloAck { reason, .. } => Err(ControlError::Rejected(
-                    reason.unwrap_or_else(|| "rejected".into()),
-                )),
-                other => Err(ControlError::UnexpectedMessage(Box::new(other))),
+                } => return Self::spawn(stream, peer, token, config),
+                ControlMessage::HelloAck { reason, .. } => {
+                    return Err(ControlError::Rejected(
+                        reason.unwrap_or_else(|| "rejected".into()),
+                    ))
+                }
+                ControlMessage::PairPinRequired {
+                    attempts_left,
+                    retry,
+                } => {
+                    let Some(prompt) = &pin_prompt else {
+                        return Err(ControlError::PinRequired);
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    prompt
+                        .send(PinRequest {
+                            attempts_left,
+                            retry,
+                            reply: tx,
+                        })
+                        .await
+                        .map_err(|_| ControlError::PinRequired)?;
+                    let pin = rx.await.ok().flatten().ok_or(ControlError::PinRequired)?;
+                    write_message(&mut stream, &ControlMessage::PairPin { pin }).await?;
+                }
+                other => return Err(ControlError::UnexpectedMessage(Box::new(other))),
             }
-        };
-        let (stream, peer, token) = timeout(config.handshake_timeout, fut)
-            .await
-            .map_err(|_| ControlError::HandshakeTimeout)??;
-        Self::spawn(stream, peer, token, config)
+        }
     }
 
     fn spawn(
@@ -388,6 +474,36 @@ impl IncomingConnection {
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.stream.peer_addr()
+    }
+
+    /// 要求發送端輸入 PIN（電視上顯示 `pin`），最多 `attempts` 次，每次等 `wait`。
+    pub async fn verify_pin(
+        &mut self,
+        pin: &str,
+        attempts: u8,
+        wait: Duration,
+    ) -> Result<PinOutcome, ControlError> {
+        let mut retry = false;
+        for used in 0..attempts {
+            let msg = ControlMessage::PairPinRequired {
+                attempts_left: attempts - used,
+                retry,
+            };
+            write_message(&mut self.stream, &msg).await?;
+            match timeout(wait, read_message(&mut self.stream)).await {
+                Err(_) => return Ok(PinOutcome::TimedOut),
+                Ok(Ok(ControlMessage::PairPin { pin: entered })) => {
+                    if constant_time_eq(entered.trim(), pin) {
+                        return Ok(PinOutcome::Matched);
+                    }
+                    retry = true;
+                }
+                Ok(Ok(ControlMessage::Bye { .. })) => return Ok(PinOutcome::Failed),
+                Ok(Ok(other)) => return Err(ControlError::UnexpectedMessage(Box::new(other))),
+                Ok(Err(e)) => return Err(e),
+            }
+        }
+        Ok(PinOutcome::Failed)
     }
 
     /// 接受連線；`token` 會回傳給發送端保存。

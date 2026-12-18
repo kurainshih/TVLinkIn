@@ -4,7 +4,7 @@
 //! mDNS 廣播、接受發送端連線、把推流與遙控指令轉給 Kotlin、回報播放進度，
 //! 以及即時鏡像（Phase 2）：收媒體通道的封包，讓 Kotlin 的解碼執行緒用
 //! [`CastReceiver::next_video_frame`] / [`CastReceiver::next_audio_frame`] 取用。
-//! 手機發送端（Phase 3）之後再加。
+//! 也提供手機發送端（Phase 3）用的 [`CastSender`]。
 //!
 //! 產生 Kotlin 綁定：
 //! ```text
@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cast_core::control::{
-    ControlListener, IncomingConnection, SessionConfig, SessionEvent, SessionHandle,
+    constant_time_eq, random_pin, ControlListener, IncomingConnection, PinOutcome, SessionConfig,
+    SessionEvent, SessionHandle,
 };
 use cast_core::discovery::Advertiser;
 use cast_core::media::MediaPacket;
@@ -35,6 +36,9 @@ use cast_protocol::PROTOCOL_VERSION;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
+mod sender;
+pub use sender::{CastSender, ConnectedTv, MirrorRequest, SenderListener, TvDevice};
+
 uniffi::setup_scaffolding!();
 
 /// 等待電視端使用者回應連線請求的時間上限。
@@ -47,6 +51,29 @@ const VIDEO_QUEUE: usize = 30;
 const AUDIO_QUEUE: usize = 50;
 /// 補關鍵幀要求的最短間隔。
 const IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
+/// PIN 最多輸入幾次。
+const PIN_ATTEMPTS: u8 = 3;
+/// 每次等發送端輸入 PIN 的時間。
+const PIN_WAIT: Duration = Duration::from_secs(60);
+/// 回報丟影格給發送端的間隔。
+const FEEDBACK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 新發送端要怎麼取得同意（規格書 3.2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingMode {
+    /// 電視上跳出「允許 / 拒絕」。
+    Confirm,
+    /// 電視上顯示 4 位數 PIN，在發送端輸入。
+    Pin,
+}
+
+/// 已配對過的發送端；帶著相同 Token 再連線時直接放行。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TrustedSender {
+    pub device_id: String,
+    pub device_name: String,
+    pub token: String,
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CastError {
@@ -56,6 +83,12 @@ pub enum CastError {
     Discovery { detail: String },
     #[error("receiver already shut down")]
     ShutDown,
+    /// 電視要求 PIN，但使用者取消輸入。
+    #[error("the TV requires a PIN")]
+    PinRequired,
+    /// 電視拒絕連線（按了拒絕或 PIN 錯太多次）。
+    #[error("rejected by TV: {reason}")]
+    Rejected { reason: String },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -72,6 +105,9 @@ pub struct ReceiverConfig {
     pub control_port: u16,
     /// 是否廣播 mDNS（測試時可關閉）。
     pub advertise: bool,
+    pub pairing_mode: PairingMode,
+    /// 已配對過的發送端（App 自己保存，啟動時帶進來）。
+    pub trusted_senders: Vec<TrustedSender>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -166,9 +202,16 @@ pub struct MediaFrame {
 /// 更新 UI 前請切回主執行緒。
 #[uniffi::export(with_foreign)]
 pub trait ReceiverListener: Send + Sync {
-    /// 有發送端要求連線。請顯示「允許 / 拒絕」後呼叫
+    /// 有發送端要求連線（配對模式為 [`PairingMode::Confirm`]）。請顯示「允許 / 拒絕」後呼叫
     /// [`CastReceiver::respond_connection`]；30 秒未回應視為拒絕。
     fn on_connection_request(&self, request_id: u64, sender: SenderInfo);
+    /// 新的發送端要配對（配對模式為 [`PairingMode::Pin`]）。請在畫面上顯示 `pin`，
+    /// 使用者可以呼叫 `respond_connection(request_id, false)` 取消。
+    fn on_pin_pairing(&self, request_id: u64, sender: SenderInfo, pin: String);
+    /// 連線請求已經結束（不論成功、拒絕或逾時），請收起確認框或 PIN 畫面。
+    fn on_request_finished(&self, request_id: u64);
+    /// 新的發送端配對成功。請把它加進信任清單並保存，下次帶進 `trusted_senders`。
+    fn on_paired(&self, sender: TrustedSender);
     fn on_connected(&self, sender: SenderInfo);
     /// 發送端要求播放影片（交給 Media3 / ExoPlayer）。
     fn on_cast_media(&self, request: CastRequest);
@@ -193,6 +236,8 @@ struct MirrorSlot {
 
 struct State {
     pending: HashMap<u64, oneshot::Sender<bool>>,
+    pairing_mode: PairingMode,
+    trusted: Vec<TrustedSender>,
     /// 目前服務中的發送端（連線請求編號, 把手）。
     active: Option<(u64, SessionHandle)>,
     mirror: Option<MirrorSlot>,
@@ -240,6 +285,8 @@ impl CastReceiver {
             max_res: config.max_res.clone(),
         };
 
+        let pairing_mode = config.pairing_mode;
+        let trusted = config.trusted_senders;
         let advertiser = if config.advertise {
             let txt = DeviceTxt {
                 id: config.device_id,
@@ -260,6 +307,8 @@ impl CastReceiver {
         let (stop_tx, stop_rx) = oneshot::channel();
         let state = Arc::new(Mutex::new(State {
             pending: HashMap::new(),
+            pairing_mode,
+            trusted,
             active: None,
             mirror: None,
             advertiser,
@@ -286,7 +335,17 @@ impl CastReceiver {
         self.control_port
     }
 
-    /// 回應 [`ReceiverListener::on_connection_request`]。
+    /// 改變之後新連線的配對方式（設定頁）。
+    pub fn set_pairing_mode(&self, mode: PairingMode) {
+        self.lock().pairing_mode = mode;
+    }
+
+    /// 更新信任清單（例如設定頁「清除已配對裝置」後傳空清單）。
+    pub fn set_trusted_senders(&self, senders: Vec<TrustedSender>) {
+        self.lock().trusted = senders;
+    }
+
+    /// 回應 [`ReceiverListener::on_connection_request`]，或取消 PIN 配對（`accept = false`）。
     pub fn respond_connection(&self, request_id: u64, accept: bool) {
         if let Some(tx) = self.lock().pending.remove(&request_id) {
             let _ = tx.send(accept);
@@ -405,7 +464,7 @@ fn recv(rx: &Mutex<Receiver<MediaFrame>>, timeout_ms: u32) -> Option<MediaFrame>
         .ok()
 }
 
-fn net_err(e: impl std::fmt::Display) -> CastError {
+pub(crate) fn net_err(e: impl std::fmt::Display) -> CastError {
     CastError::Network {
         detail: e.to_string(),
     }
@@ -456,35 +515,18 @@ async fn accept_loop(
         let state = state.clone();
         let local = local.clone();
         tokio::spawn(async move {
-            {
-                let listener = listener.clone();
-                let info = info.clone();
-                // Kotlin 端可能在回呼裡做阻塞工作，放到 blocking 執行緒。
-                let _ = tokio::task::spawn_blocking(move || {
-                    listener.on_connection_request(request_id, info)
-                })
-                .await;
-            }
-            let accepted = matches!(
-                tokio::time::timeout(CONNECTION_DECISION_TIMEOUT, rx).await,
-                Ok(Ok(true))
-            );
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .remove(&request_id);
-            if !accepted {
-                let _ = incoming.reject(local, "not accepted on TV").await;
+            let Some(session) = authorize(
+                incoming,
+                request_id,
+                info.clone(),
+                rx,
+                &local,
+                &listener,
+                &state,
+            )
+            .await
+            else {
                 return;
-            }
-            let token = uuid::Uuid::new_v4().to_string();
-            let session = match incoming.accept(local, Some(token)).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "accept handshake failed");
-                    return;
-                }
             };
             let (handle, mut events) = session.split();
             // 電視一次只服務一個發送端：新的連線取代舊的。
@@ -575,6 +617,113 @@ async fn accept_loop(
             }
         });
     }
+}
+
+type ListenerCall = Box<dyn FnOnce(&dyn ReceiverListener) + Send>;
+
+/// 決定是否接受這個發送端：認得的 Token 直接放行，否則依配對模式按「允許」或輸入 PIN。
+async fn authorize(
+    mut incoming: IncomingConnection,
+    request_id: u64,
+    info: SenderInfo,
+    cancel: oneshot::Receiver<bool>,
+    local: &PeerInfo,
+    listener: &Arc<dyn ReceiverListener>,
+    state: &Arc<Mutex<State>>,
+) -> Option<cast_core::control::ControlSession> {
+    let remove_pending = || {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .remove(&request_id);
+    };
+    let (mode, known) = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let known = incoming.token().and_then(|t| {
+            st.trusted
+                .iter()
+                .find(|s| s.device_id == info.device_id && constant_time_eq(&s.token, t))
+                .map(|s| s.token.clone())
+        });
+        (st.pairing_mode, known)
+    };
+    if let Some(token) = known {
+        remove_pending();
+        return match incoming.accept(local.clone(), Some(token)).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(error = %e, "accept handshake failed");
+                None
+            }
+        };
+    }
+
+    // Kotlin 端可能在回呼裡做阻塞工作，放到 blocking 執行緒。
+    let call = |f: ListenerCall| {
+        let listener = listener.clone();
+        tokio::task::spawn_blocking(move || f(listener.as_ref()))
+    };
+
+    let accepted = match mode {
+        PairingMode::Confirm => {
+            let req_info = info.clone();
+            let _ = call(Box::new(move |l| {
+                l.on_connection_request(request_id, req_info)
+            }))
+            .await;
+            matches!(
+                tokio::time::timeout(CONNECTION_DECISION_TIMEOUT, cancel).await,
+                Ok(Ok(true))
+            )
+        }
+        PairingMode::Pin => {
+            let pin = random_pin();
+            let (req_info, shown) = (info.clone(), pin.clone());
+            let _ = call(Box::new(move |l| {
+                l.on_pin_pairing(request_id, req_info, shown)
+            }))
+            .await;
+            tokio::select! {
+                res = incoming.verify_pin(&pin, PIN_ATTEMPTS, PIN_WAIT) => {
+                    matches!(res, Ok(PinOutcome::Matched))
+                }
+                // 電視上按了取消（或接收端關閉）。
+                _ = cancel => false,
+            }
+        }
+    };
+    remove_pending();
+    let _ = call(Box::new(move |l| l.on_request_finished(request_id))).await;
+
+    if !accepted {
+        let reason = match mode {
+            PairingMode::Confirm => "not accepted on TV",
+            PairingMode::Pin => "wrong PIN",
+        };
+        let _ = incoming.reject(local.clone(), reason).await;
+        return None;
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let session = match incoming.accept(local.clone(), Some(token.clone())).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "accept handshake failed");
+            return None;
+        }
+    };
+    let trusted = TrustedSender {
+        device_id: info.device_id,
+        device_name: info.device_name,
+        token,
+    };
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.trusted.retain(|s| s.device_id != trusted.device_id);
+        st.trusted.push(trusted.clone());
+    }
+    let _ = call(Box::new(move |l| l.on_paired(trusted))).await;
+    Some(session)
 }
 
 /// 結束符合條件的鏡像；有結束任何東西時回傳 `true`。
@@ -680,6 +829,9 @@ struct Feeder {
     control: SessionHandle,
     waiting_keyframe: bool,
     last_idr_request: Option<Instant>,
+    /// 上次回報之後丟掉的影格數。
+    dropped: u32,
+    last_feedback: Instant,
 }
 
 impl Feeder {
@@ -694,6 +846,8 @@ impl Feeder {
             control,
             waiting_keyframe: false,
             last_idr_request: None,
+            dropped: 0,
+            last_feedback: Instant::now(),
         }
     }
 
@@ -710,16 +864,19 @@ impl Feeder {
                 let _ = self.audio.try_send(frame);
             }
             StreamType::Video => {
+                self.report();
                 if self.waiting_keyframe {
                     if frame.keyframe || frame.codec_config {
                         self.waiting_keyframe = false;
                     } else {
+                        self.dropped += 1;
                         return;
                     }
                 }
                 match self.video.try_send(frame) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
+                        self.dropped += 1;
                         self.waiting_keyframe = true;
                         self.request_idr();
                     }
@@ -727,6 +884,18 @@ impl Feeder {
                 }
             }
         }
+    }
+
+    /// 定期告訴發送端丟了多少影格，讓它降碼率（規格書 3.3）。
+    fn report(&mut self) {
+        if self.dropped == 0 || self.last_feedback.elapsed() < FEEDBACK_INTERVAL {
+            return;
+        }
+        self.control.send(ControlMessage::MirrorFeedback {
+            dropped_frames: self.dropped,
+        });
+        self.dropped = 0;
+        self.last_feedback = Instant::now();
     }
 
     fn request_idr(&mut self) {

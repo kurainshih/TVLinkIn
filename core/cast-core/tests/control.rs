@@ -223,3 +223,95 @@ async fn heartbeat_measures_round_trip_time() {
     assert!(rtt < 100, "loopback rtt {rtt}ms");
     assert!(tv.handle().rtt_ms().is_some(), "both sides measure");
 }
+
+#[tokio::test]
+async fn pin_pairing_retries_then_succeeds() {
+    use cast_core::control::{PinOutcome, PinRequest};
+    let listener = ControlListener::bind("127.0.0.1:0", fast()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut incoming = listener.accept().await.unwrap();
+        let outcome = incoming
+            .verify_pin("0427", 3, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(outcome, PinOutcome::Matched);
+        incoming
+            .accept(peer("TV"), Some("tok-pin".into()))
+            .await
+            .unwrap()
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<PinRequest>(1);
+    let prompt = tokio::spawn(async move {
+        let first = rx.recv().await.unwrap();
+        assert_eq!((first.attempts_left, first.retry), (3, false));
+        first.reply.send(Some("1111".into())).unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_eq!((second.attempts_left, second.retry), (2, true));
+        second.reply.send(Some(" 0427 ".into())).unwrap();
+    });
+
+    let sender = ControlSession::connect_with_pin(addr, peer("Sender"), None, fast(), Some(tx))
+        .await
+        .unwrap();
+    prompt.await.unwrap();
+    let _tv = server.await.unwrap();
+    assert_eq!(sender.token(), Some("tok-pin"));
+}
+
+#[tokio::test]
+async fn pin_pairing_fails_after_attempts() {
+    let listener = ControlListener::bind("127.0.0.1:0", fast()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut incoming = listener.accept().await.unwrap();
+        let outcome = incoming
+            .verify_pin("0427", 2, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(outcome, cast_core::control::PinOutcome::Failed);
+        incoming.reject(peer("TV"), "wrong PIN").await.unwrap();
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            let req: cast_core::control::PinRequest = req;
+            let _ = req.reply.send(Some("9999".into()));
+        }
+    });
+    let err = ControlSession::connect_with_pin(addr, peer("Sender"), None, fast(), Some(tx))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, ControlError::Rejected(r) if r == "wrong PIN"));
+    server.await.unwrap();
+
+    // 沒提供輸入方式時直接回報需要 PIN。
+    let listener = ControlListener::bind("127.0.0.1:0", fast()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut incoming = listener.accept().await.unwrap();
+        let _ = incoming.verify_pin("1234", 3, Duration::from_secs(2)).await;
+    });
+    let err = ControlSession::connect(addr, peer("Sender"), None, fast())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, ControlError::PinRequired));
+}
+
+#[test]
+fn random_pin_is_four_digits() {
+    for _ in 0..100 {
+        let pin = cast_core::control::random_pin();
+        assert_eq!(pin.len(), 4);
+        assert!(pin.chars().all(|c| c.is_ascii_digit()));
+    }
+    assert!(cast_core::control::constant_time_eq("0427", "0427"));
+    assert!(!cast_core::control::constant_time_eq("0427", "0428"));
+    assert!(!cast_core::control::constant_time_eq("0427", "042"));
+}
