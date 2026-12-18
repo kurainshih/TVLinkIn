@@ -25,6 +25,14 @@ const RESOLUTIONS: &[(&str, u32, u32)] = &[
 const FPS_OPTIONS: &[u32] = &[30, 60];
 const DEFAULT_BITRATE_MBPS: f32 = 8.;
 
+#[derive(Clone, Copy)]
+enum PinKey {
+    Digit(char),
+    Back,
+    Submit,
+    Cancel,
+}
+
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts", "m2ts"];
 const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 
@@ -51,12 +59,23 @@ enum Link {
     Idle,
     Connecting(String),
     Connected(String),
+    /// 意外斷線，正在自動重連。
+    Reconnecting(String),
+}
+
+/// 電視要求 PIN 時的輸入狀態。
+#[derive(Clone, PartialEq)]
+struct PinEntry {
+    digits: String,
+    attempts_left: u8,
+    retry: bool,
 }
 
 pub struct SenderApp {
     commands: flume::Sender<Command>,
     devices: Vec<DiscoveredDevice>,
     link: Link,
+    pin: Option<PinEntry>,
     latency_ms: Option<u32>,
     notice: Option<SharedString>,
     video: Option<PathBuf>,
@@ -149,6 +168,7 @@ impl SenderApp {
             commands: bridge.commands,
             devices: Vec::new(),
             link: Link::Idle,
+            pin: None,
             latency_ms: None,
             notice: None,
             video: None,
@@ -228,20 +248,40 @@ impl SenderApp {
             Event::DiscoveryFailed(e) => self.notice = Some(format!("無法掃描區網：{e}").into()),
             Event::Connecting { name } => {
                 self.link = Link::Connecting(name);
-                self.notice = Some("請在電視上按「允許」".into());
+                self.pin = None;
+                self.notice = Some("如果電視上跳出詢問，請按「允許」".into());
+            }
+            Event::PinRequired {
+                attempts_left,
+                retry,
+            } => {
+                self.pin = Some(PinEntry {
+                    digits: String::new(),
+                    attempts_left,
+                    retry,
+                });
+                self.notice = None;
+            }
+            Event::Reconnecting { name } => {
+                self.link = Link::Reconnecting(name);
+                self.mirror_stats = None;
+                self.notice = Some("與電視的連線中斷，正在自動重新連線…".into());
             }
             Event::Latency(ms) => self.latency_ms = ms,
             Event::Connected { name } => {
                 self.link = Link::Connected(name);
+                self.pin = None;
                 self.latency_ms = None;
                 self.notice = None;
             }
             Event::ConnectFailed(e) => {
                 self.link = Link::Idle;
+                self.pin = None;
                 self.notice = Some(format!("連線失敗：{e}").into());
             }
             Event::Disconnected(reason) => {
                 self.link = Link::Idle;
+                self.pin = None;
                 self.mirror = MirrorPhase::Idle;
                 self.mirror_stats = None;
                 self.now_playing = None;
@@ -368,7 +408,7 @@ impl SenderApp {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let connected = match &self.link {
-            Link::Connected(n) | Link::Connecting(n) => Some(n.clone()),
+            Link::Connected(n) | Link::Connecting(n) | Link::Reconnecting(n) => Some(n.clone()),
             Link::Idle => None,
         };
         v_flex()
@@ -423,16 +463,144 @@ impl SenderApp {
                             })),
                     )
             }))
-            .when(matches!(self.link, Link::Connected(_)), |el| {
+            .when(
+                matches!(self.link, Link::Connected(_) | Link::Reconnecting(_)),
+                |el| {
+                    el.child(
+                        Button::new("disconnect")
+                            .label(if matches!(self.link, Link::Reconnecting(_)) {
+                                "停止重新連線"
+                            } else {
+                                "中斷連線"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send(Command::Disconnect);
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn pin_key(&mut self, key: PinKey) {
+        let Some(pin) = &mut self.pin else { return };
+        match key {
+            PinKey::Digit(d) if pin.digits.len() < 4 => pin.digits.push(d),
+            PinKey::Digit(_) => {}
+            PinKey::Back => {
+                pin.digits.pop();
+            }
+            PinKey::Submit if pin.digits.len() == 4 => {
+                let digits = std::mem::take(&mut pin.digits);
+                self.pin = None;
+                self.send(Command::SubmitPin(Some(digits)));
+            }
+            PinKey::Submit => {}
+            PinKey::Cancel => {
+                self.pin = None;
+                self.send(Command::SubmitPin(None));
+            }
+        }
+    }
+
+    /// 規格書 3.2：輸入電視上顯示的 4 位數 PIN。
+    fn render_pin(&mut self, pin: PinEntry, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let border = theme.border;
+        let slots = (0..4).map(|i| {
+            div()
+                .w(px(44.))
+                .h(px(52.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .text_xl()
+                .child(
+                    pin.digits
+                        .chars()
+                        .nth(i)
+                        .map(|c| c.to_string())
+                        .unwrap_or_default(),
+                )
+        });
+        let key = |label: &'static str, k: PinKey, cx: &mut Context<Self>| {
+            Button::new(SharedString::from(format!("pin-{label}")))
+                .label(label)
+                .w(px(64.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pin_key(k);
+                    cx.notify();
+                }))
+        };
+        let digit_row = |digits: [char; 3], cx: &mut Context<Self>| {
+            h_flex().gap_2().children(digits.map(|d| {
+                Button::new(SharedString::from(format!("pin-{d}")))
+                    .label(d.to_string())
+                    .w(px(64.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pin_key(PinKey::Digit(d));
+                        cx.notify();
+                    }))
+            }))
+        };
+        v_flex()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .child(div().text_lg().child("請輸入電視上顯示的 PIN 碼"))
+            .when(pin.retry, |el| {
                 el.child(
-                    Button::new("disconnect")
-                        .label("中斷連線")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.send(Command::Disconnect);
-                            cx.notify();
-                        })),
+                    div()
+                        .text_sm()
+                        .text_color(danger)
+                        .child(format!("PIN 不對，還可以再試 {} 次", pin.attempts_left)),
                 )
             })
+            .when(!pin.retry, |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("配對一次之後，這台電腦下次會自動連上。"),
+                )
+            })
+            .child(h_flex().gap_2().children(slots))
+            .child(digit_row(['1', '2', '3'], cx))
+            .child(digit_row(['4', '5', '6'], cx))
+            .child(digit_row(['7', '8', '9'], cx))
+            .child(
+                h_flex().gap_2().child(key("←", PinKey::Back, cx)).child(
+                    Button::new("pin-0")
+                        .label("0")
+                        .w(px(64.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pin_key(PinKey::Digit('0'));
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("pin-ok")
+                            .primary()
+                            .label("確定")
+                            .disabled(pin.digits.len() != 4)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pin_key(PinKey::Submit);
+                                cx.notify();
+                            })),
+                    )
+                    .child(key("取消", PinKey::Cancel, cx)),
+            )
     }
 
     /// 右側：連線狀態、分頁（螢幕鏡像 / 推送影片）與內容。
@@ -473,8 +641,12 @@ impl SenderApp {
                         Link::Connected(n) => {
                             format!("已連線「{n}」 · {}", latency_label(self.latency_ms))
                         }
+                        Link::Reconnecting(n) => format!("正在重新連線「{n}」…"),
                     })),
             )
+            .when_some(self.pin.clone(), |el, pin| {
+                el.child(self.render_pin(pin, cx).into_any_element())
+            })
             .when_some(self.notice.clone(), |el, n| {
                 el.child(div().text_sm().text_color(danger).child(n))
             })
@@ -550,6 +722,13 @@ impl SenderApp {
                         " · 實際 {:.0} FPS · {:.1} Mbps · 編碼 {:.1} ms",
                         st.fps, st.mbps, st.encode_ms
                     ));
+                    let target = self.bitrate_kbps(cx);
+                    if st.bitrate_kbps + 100 < target {
+                        s.push_str(&format!(
+                            " · 網路較慢，碼率自動降到 {:.1} Mbps",
+                            st.bitrate_kbps as f32 / 1000.
+                        ));
+                    }
                     if st.dropped > 0 {
                         s.push_str(&format!(" · 網路塞車丟了 {} 包", st.dropped));
                     }

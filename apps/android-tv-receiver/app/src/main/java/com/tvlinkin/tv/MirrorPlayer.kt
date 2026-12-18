@@ -2,6 +2,7 @@ package com.tvlinkin.tv
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -14,8 +15,11 @@ import uniffi.cast_ffi.MirrorConfig
 
 /**
  * 即時鏡像播放（規格書 4.4）：
- * - 影像：從 Rust 取 Annex-B 封包，直接餵給 MediaCodec 硬體解碼，解完立刻畫到 Surface。
+ * - 影像：從 Rust 取 Annex-B 封包，直接餵給 MediaCodec 硬體解碼。
  * - 聲音：16-bit PCM 交給低延遲的 AudioTrack。
+ * - 影音同步（規格書 Phase 4，±30 ms）：以聲音實際播到的時間點當時鐘，
+ *   用 `releaseOutputBuffer(index, renderTimeNs)` 讓每張畫面在對應的聲音播出時才顯示。
+ *   沒有聲音時解完立刻顯示，延遲最低。聲音緩衝堆太多時丟掉一些，避免越拖越慢。
  *
  * 兩條都是背景執行緒，用 `nextVideoFrame` / `nextAudioFrame` 的逾時輪詢，
  * 所以 [release] 之後最多 100 ms 就會結束。
@@ -35,6 +39,11 @@ class MirrorPlayer(
 
     /** 最近一次的 SPS/PPS；重建解碼器時要先送它。 */
     @Volatile private var lastCodecConfig: ByteArray? = null
+
+    /** 聲音時鐘：在 [clockNanos]（System.nanoTime）時，喇叭正在播 [clockPtsUs] 的聲音。 */
+    private class AudioClock(val clockPtsUs: Long, val clockNanos: Long)
+
+    @Volatile private var audioClock: AudioClock? = null
 
     @Synchronized
     fun attach(surface: Surface) {
@@ -95,7 +104,11 @@ class MirrorPlayer(
             receiver.requestKeyframe()
         }
         while (running && !Thread.currentThread().isInterrupted) {
-            val frame = receiver.nextVideoFrame(POLL_MS) ?: continue
+            val frame = receiver.nextVideoFrame(VIDEO_POLL_MS)
+            if (frame == null) {
+                drain(codec, info)
+                continue
+            }
             if (frame.codecConfig) {
                 lastCodecConfig = frame.data
                 queue(codec, frame.data, frame.timestampUs.toLong(), MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
@@ -153,10 +166,27 @@ class MirrorPlayer(
         while (true) {
             val index = codec.dequeueOutputBuffer(info, 0)
             when {
-                index >= 0 -> codec.releaseOutputBuffer(index, true)
+                index >= 0 -> codec.releaseOutputBuffer(index, renderTimeNs(info.presentationTimeUs))
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> reportSize(codec.outputFormat)
                 else -> return
             }
+        }
+    }
+
+    /** 這張畫面應該在什麼時候顯示（System.nanoTime）。 */
+    private fun renderTimeNs(ptsUs: Long): Long {
+        val now = System.nanoTime()
+        val clock = audioClock ?: return now
+        // 聲音時鐘太舊（例如聲音斷了）就不等，直接顯示。
+        if (now - clock.clockNanos > CLOCK_STALE_NS) return now
+        val target = clock.clockNanos + (ptsUs - clock.clockPtsUs) * 1_000
+        val wait = target - now
+        return when {
+            // 已經晚了：馬上顯示，不丟畫面。
+            wait <= 0 -> now
+            // 要等太久代表時間對不上（例如發送端重開），不要讓畫面卡住。
+            wait > MAX_VIDEO_WAIT_NS -> now
+            else -> target
         }
     }
 
@@ -204,9 +234,21 @@ class MirrorPlayer(
         }
         try {
             track.play()
+            val bytesPerFrame = channels * 2
+            val ts = AudioTimestamp()
+            var framesWritten = 0L
+            var dropping = false
             while (running) {
                 val frame: MediaFrame = receiver.nextAudioFrame(POLL_MS) ?: continue
+                val played = playedFrames(track, ts)
+                val buffered = framesWritten - played
+                // 緩衝超過上限就丟，降回下限才繼續寫，讓延遲維持在低檔。
+                if (buffered > sampleRate * MAX_AUDIO_BUFFER_MS / 1000) dropping = true
+                if (dropping && buffered <= sampleRate * TARGET_AUDIO_BUFFER_MS / 1000) dropping = false
+                if (dropping) continue
                 track.write(frame.data, 0, frame.data.size, AudioTrack.WRITE_BLOCKING)
+                framesWritten += frame.data.size / bytesPerFrame
+                updateClock(track, ts, frame, bytesPerFrame, sampleRate, framesWritten)
             }
         } catch (e: Exception) {
             Log.w(TAG, "audio playback failed", e)
@@ -219,8 +261,40 @@ class MirrorPlayer(
         }
     }
 
+    /** 喇叭已經播出的樣本數。 */
+    private fun playedFrames(track: AudioTrack, ts: AudioTimestamp): Long =
+        if (track.getTimestamp(ts)) {
+            // 時間戳之後又過了一點時間，補上這段已經播掉的量。
+            ts.framePosition + (System.nanoTime() - ts.nanoTime) * track.sampleRate / 1_000_000_000L
+        } else {
+            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        }
+
+    /** 依剛寫進去的封包，推算現在喇叭正在播的時間點。 */
+    private fun updateClock(
+        track: AudioTrack,
+        ts: AudioTimestamp,
+        frame: MediaFrame,
+        bytesPerFrame: Int,
+        sampleRate: Int,
+        framesWritten: Long,
+    ) {
+        val now = System.nanoTime()
+        val endPtsUs = frame.timestampUs.toLong() + frame.data.size / bytesPerFrame * 1_000_000L / sampleRate
+        val pending = (framesWritten - playedFrames(track, ts)).coerceAtLeast(0)
+        val playingPts = endPtsUs - pending * 1_000_000L / sampleRate
+        audioClock = AudioClock(playingPts, now)
+    }
+
     companion object {
         private const val TAG = "TVLinkIn"
         private const val POLL_MS: UInt = 100u
+        private const val VIDEO_POLL_MS: UInt = 10u
+        /** 聲音緩衝超過這個量就開始丟。 */
+        private const val MAX_AUDIO_BUFFER_MS = 150
+        /** 丟到剩這個量再繼續寫。 */
+        private const val TARGET_AUDIO_BUFFER_MS = 60
+        private const val CLOCK_STALE_NS = 300_000_000L
+        private const val MAX_VIDEO_WAIT_NS = 250_000_000L
     }
 }

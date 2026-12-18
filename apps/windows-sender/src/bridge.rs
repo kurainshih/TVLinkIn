@@ -3,13 +3,18 @@
 //! cast-core 跑在獨立執行緒的 tokio runtime；介面透過 flume channel
 //! 送出 [`Command`]，並在 GPUI 的 executor 上 `recv_async` 接收 [`Event`]。
 
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cast_core::bitrate::BitrateController;
 use cast_core::casting::prepare_cast;
-use cast_core::control::{ControlSession, SessionConfig, SessionEvent, SessionHandle};
+use cast_core::control::{
+    CloseReason, ControlError, ControlSession, PinRequest, SessionConfig, SessionEvent,
+    SessionHandle,
+};
 use cast_core::discovery::{Browser, DiscoveredDevice, DiscoveryEvent};
 use cast_core::media_server::MediaServer;
 use cast_core::mirror::MediaSink;
@@ -23,6 +28,14 @@ use cast_protocol::PROTOCOL_VERSION;
 
 use crate::audio::{self, LoopbackAudio};
 use crate::capture::{self, Capture, SourceId};
+use crate::store::Store;
+
+/// 斷線後嘗試重連多久（規格書 Phase 4「斷線自動重連」）。
+const RECONNECT_FOR: Duration = Duration::from_secs(30);
+/// 兩次重連嘗試的間隔。
+const RECONNECT_EVERY: Duration = Duration::from_secs(2);
+/// 動態碼率的最低值。
+const MIN_BITRATE_BPS: u32 = 1_500_000;
 
 /// 鏡像設定（規格書 4.2「鏡像設定區」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +57,8 @@ pub struct MirrorStats {
     pub mbps: f32,
     pub encode_ms: f32,
     pub dropped: u64,
+    /// 目前實際使用的碼率（網路不好時會自動調低）。
+    pub bitrate_kbps: u32,
 }
 
 /// 介面送給核心的指令。
@@ -60,6 +75,8 @@ pub enum Command {
     StopMirror,
     /// 鏡像中調整碼率。
     MirrorBitrate(u32),
+    /// 回覆 [`Event::PinRequired`]；`None` 表示取消。
+    SubmitPin(Option<String>),
 }
 
 /// 核心回報給介面的事件。
@@ -77,6 +94,15 @@ pub enum Event {
         name: String,
     },
     ConnectFailed(String),
+    /// 電視要求輸入畫面上的 4 位數 PIN。用 [`Command::SubmitPin`] 回覆。
+    PinRequired {
+        attempts_left: u8,
+        retry: bool,
+    },
+    /// 斷線了，正在自動重連（鏡像會在連上後恢復）。
+    Reconnecting {
+        name: String,
+    },
     Disconnected(String),
     CastStarted {
         title: String,
@@ -110,6 +136,7 @@ pub struct Bridge {
 
 /// 啟動背景執行緒與 tokio runtime。
 pub fn start(device_name: String) -> Bridge {
+    let store = Store::load();
     let (cmd_tx, cmd_rx) = flume::unbounded();
     let (ev_tx, ev_rx) = flume::unbounded();
     std::thread::Builder::new()
@@ -120,7 +147,7 @@ pub fn start(device_name: String) -> Bridge {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(run(device_name, cmd_rx, ev_tx));
+            rt.block_on(run(device_name, store, cmd_rx, ev_tx));
         })
         .expect("spawn core thread");
     Bridge {
@@ -131,25 +158,55 @@ pub fn start(device_name: String) -> Bridge {
 
 struct Active {
     handle: SessionHandle,
+    device: DiscoveredDevice,
     receiver_addr: SocketAddr,
     events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
 }
 
+/// 斷線後的自動重連狀態。
+struct Reconnect {
+    device: DiscoveredDevice,
+    until: Instant,
+    next_try: Instant,
+    /// 斷線前正在鏡像的設定，連上後自動恢復。
+    mirror: Option<MirrorSettings>,
+}
+
+type Discovery = Option<(
+    Browser,
+    tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>,
+)>;
+
+struct Core {
+    local: PeerInfo,
+    store: Store,
+    events: flume::Sender<Event>,
+    media: Option<MediaServer>,
+    active: Option<Active>,
+    mirror: MirrorState,
+    reconnect: Option<Reconnect>,
+    /// 掃描到的電視（設備 ID → 最新資訊），重連時用來取得新位址。
+    devices: HashMap<String, DiscoveredDevice>,
+    /// 連線過程中收到、要等連線結束才處理的指令。
+    backlog: VecDeque<Command>,
+}
+
 async fn run(
     device_name: String,
+    store: Store,
     commands: flume::Receiver<Command>,
     events: flume::Sender<Event>,
 ) {
     let local = PeerInfo {
         protocol_version: PROTOCOL_VERSION,
-        device_id: uuid::Uuid::new_v4().to_string(),
+        device_id: store.device_id.clone(),
         device_name,
         codecs: vec!["h264".into(), "hevc".into(), "opus".into()],
         max_res: String::new(),
     };
 
     // 掃描器要保持存活。
-    let mut discovery = match Browser::start(None) {
+    let mut discovery: Discovery = match Browser::start(None) {
         Ok((browser, rx)) => Some((browser, rx)),
         Err(e) => {
             let _ = events.send(Event::DiscoveryFailed(e.to_string()));
@@ -165,149 +222,392 @@ async fn run(
         }
     };
 
-    let mut active: Option<Active> = None;
-    let mut mirror = MirrorState::Idle;
-    let mut latency_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut core = Core {
+        local,
+        store,
+        events,
+        media,
+        active: None,
+        mirror: MirrorState::Idle,
+        reconnect: None,
+        devices: HashMap::new(),
+        backlog: VecDeque::new(),
+    };
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
+        if let Some(cmd) = core.backlog.pop_front() {
+            core.command(cmd, &commands).await;
+            continue;
+        }
         tokio::select! {
             cmd = commands.recv_async() => {
                 let Ok(cmd) = cmd else { break };
-                match cmd {
-                    Command::Connect(device) => {
-                        mirror.end(&active, None, &events);
-                        if let Some(a) = active.take() {
-                            a.handle.close(None);
-                        }
-                        active = connect(&device, &local, &events).await;
-                    }
-                    Command::Disconnect => {
-                        mirror.end(&active, Some("已中斷連線"), &events);
-                        if let Some(a) = active.take() {
-                            a.handle.close(None);
-                            let _ = events.send(Event::Disconnected("已中斷連線".into()));
-                        }
-                        if let Some(m) = &media {
-                            m.clear();
-                        }
-                    }
-                    Command::Cast { video, subtitle } => {
-                        let (Some(a), Some(m)) = (&active, &media) else {
-                            let _ = events.send(Event::CastFailed("請先連線到電視".into()));
-                            continue;
-                        };
-                        // 一次只推一部片：清掉先前登記的檔案。
-                        m.clear();
-                        match prepare_cast(m, &video, subtitle.as_deref(), a.receiver_addr.ip()) {
-                            Ok(p) => {
-                                a.handle.send(p.message);
-                                let _ = events.send(Event::CastStarted { title: p.video.file_name });
-                            }
-                            Err(e) => {
-                                let _ = events.send(Event::CastFailed(e.to_string()));
-                            }
-                        }
-                    }
-                    Command::Playback(action) => {
-                        if let Some(a) = &active {
-                            a.handle.send(ControlMessage::PlaybackCtrl(action));
-                        }
-                    }
-                    Command::StartMirror(settings) => {
-                        mirror.end(&active, None, &events);
-                        match &active {
-                            Some(a) => mirror = request_mirror(a, settings, &events),
-                            None => { let _ = events.send(Event::MirrorFailed("請先連線到電視".into())); }
-                        }
-                    }
-                    Command::StopMirror => mirror.end(&active, Some("已停止鏡像"), &events),
-                    Command::MirrorBitrate(kbps) => {
-                        if let MirrorState::Running(r) = &mut mirror {
-                            r.pipeline.set_bitrate(kbps.saturating_mul(1000));
-                        }
-                    }
-                }
+                core.command(cmd, &commands).await;
             }
-            _ = latency_tick.tick() => {
-                if let Some(a) = &active {
-                    let _ = events.send(Event::Latency(a.handle.rtt_ms()));
-                }
-                match &mut mirror {
-                    MirrorState::Running(r) => {
-                        if let Some(reason) = r.failure() {
-                            mirror.end(&active, Some(reason), &events);
-                        } else {
-                            let _ = events.send(Event::MirrorStats(r.stats()));
-                        }
-                    }
-                    MirrorState::Waiting(w) if w.since.elapsed() > Duration::from_secs(10) => {
-                        mirror.fail(&active, "電視沒有回應鏡像請求", &events);
-                    }
-                    _ => {}
-                }
-            }
+            _ = tick.tick() => core.tick(&commands).await,
             ev = next_discovery(&mut discovery) => match ev {
-                Some(DiscoveryEvent::Found(d)) => { let _ = events.send(Event::DeviceFound(d)); }
-                Some(DiscoveryEvent::Lost { fullname }) => { let _ = events.send(Event::DeviceLost { fullname }); }
+                Some(DiscoveryEvent::Found(d)) => {
+                    core.devices.insert(d.txt.id.clone(), d.clone());
+                    let _ = core.events.send(Event::DeviceFound(d));
+                }
+                Some(DiscoveryEvent::Lost { fullname }) => {
+                    let _ = core.events.send(Event::DeviceLost { fullname });
+                }
                 None => discovery = None,
             },
-            ev = next_session(&mut active) => match ev {
-                Some(SessionEvent::Message(ControlMessage::PlaybackStatus { state, position_ms, duration_ms, volume })) => {
-                    let _ = events.send(Event::Status { state, position_ms, duration_ms, volume });
-                }
-                Some(SessionEvent::Message(ControlMessage::RequestIdr)) => {
-                    if let MirrorState::Running(r) = &mirror {
-                        r.pipeline.request_keyframe();
-                    }
-                }
-                Some(SessionEvent::Message(ControlMessage::MirrorReady { media_port })) => {
-                    let waiting = match std::mem::replace(&mut mirror, MirrorState::Idle) {
-                        MirrorState::Waiting(w) => Some(w),
-                        other => { mirror = other; None }
-                    };
-                    if let (Some(w), Some(a)) = (waiting, &active) {
-                        let addr = SocketAddr::new(a.receiver_addr.ip(), media_port);
-                        match start_running(w, addr).await {
-                            Ok((running, started)) => {
-                                let _ = events.send(started);
-                                mirror = MirrorState::Running(running);
-                            }
-                            Err(e) => {
-                                a.handle.send(ControlMessage::StopMirror { reason: Some(e.clone()) });
-                                let _ = events.send(Event::MirrorFailed(e));
-                            }
-                        }
-                    }
-                }
-                Some(SessionEvent::Message(ControlMessage::StopMirror { reason })) => {
-                    if !matches!(mirror, MirrorState::Idle) {
-                        tracing::info!(?reason, "receiver stopped mirroring");
-                        mirror.close();
-                        let _ = events.send(Event::MirrorStopped("電視端結束了鏡像".into()));
-                    }
-                }
-                Some(SessionEvent::Message(other)) => tracing::debug!(?other, "unhandled"),
-                Some(SessionEvent::Closed(reason)) => {
-                    if !matches!(mirror, MirrorState::Idle) {
-                        mirror.close();
-                        let _ = events.send(Event::MirrorStopped("與電視的連線中斷".into()));
-                    }
-                    active = None;
-                    if let Some(m) = &media { m.clear(); }
-                    let _ = events.send(Event::Disconnected(format!("{reason:?}")));
-                }
-                None => active = None,
-            },
+            ev = next_session(&mut core.active) => core.session_event(ev).await,
         }
     }
 }
 
-async fn next_discovery(
-    d: &mut Option<(
-        Browser,
-        tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>,
-    )>,
-) -> Option<DiscoveryEvent> {
+impl Core {
+    fn emit(&self, ev: Event) {
+        let _ = self.events.send(ev);
+    }
+
+    async fn command(&mut self, cmd: Command, commands: &flume::Receiver<Command>) {
+        match cmd {
+            Command::Connect(device) => {
+                self.reconnect = None;
+                self.mirror.end(&self.active, None, &self.events);
+                if let Some(a) = self.active.take() {
+                    a.handle.close(None);
+                }
+                self.active = self.connect(device, commands).await;
+            }
+            Command::Disconnect => {
+                self.mirror
+                    .end(&self.active, Some("已中斷連線"), &self.events);
+                let was_reconnecting = self.reconnect.take().is_some();
+                if let Some(a) = self.active.take() {
+                    a.handle.close(None);
+                    self.emit(Event::Disconnected("已中斷連線".into()));
+                } else if was_reconnecting {
+                    self.emit(Event::Disconnected("已停止重新連線".into()));
+                }
+                if let Some(m) = &self.media {
+                    m.clear();
+                }
+            }
+            Command::Cast { video, subtitle } => {
+                let (Some(a), Some(m)) = (&self.active, &self.media) else {
+                    self.emit(Event::CastFailed("請先連線到電視".into()));
+                    return;
+                };
+                // 一次只推一部片：清掉先前登記的檔案。
+                m.clear();
+                match prepare_cast(m, &video, subtitle.as_deref(), a.receiver_addr.ip()) {
+                    Ok(p) => {
+                        a.handle.send(p.message);
+                        self.emit(Event::CastStarted {
+                            title: p.video.file_name,
+                        });
+                    }
+                    Err(e) => self.emit(Event::CastFailed(e.to_string())),
+                }
+            }
+            Command::Playback(action) => {
+                if let Some(a) = &self.active {
+                    a.handle.send(ControlMessage::PlaybackCtrl(action));
+                }
+            }
+            Command::StartMirror(settings) => {
+                self.mirror.end(&self.active, None, &self.events);
+                match &self.active {
+                    Some(a) => self.mirror = request_mirror(a, settings, &self.events),
+                    None => self.emit(Event::MirrorFailed("請先連線到電視".into())),
+                }
+            }
+            Command::StopMirror => {
+                if let Some(r) = &mut self.reconnect {
+                    r.mirror = None;
+                }
+                self.mirror
+                    .end(&self.active, Some("已停止鏡像"), &self.events)
+            }
+            Command::MirrorBitrate(kbps) => {
+                if let MirrorState::Running(r) = &mut self.mirror {
+                    r.settings.bitrate_kbps = kbps;
+                    let bps = r.bitrate.set_target(kbps.saturating_mul(1000));
+                    r.pipeline.set_bitrate(bps);
+                }
+            }
+            // 沒有在等 PIN 時收到，忽略。
+            Command::SubmitPin(_) => {}
+        }
+    }
+
+    /// 連線並完成配對。等電視「允許」或使用者輸入 PIN 的期間仍會處理介面指令。
+    async fn connect(
+        &mut self,
+        device: DiscoveredDevice,
+        commands: &flume::Receiver<Command>,
+    ) -> Option<Active> {
+        self.emit(Event::Connecting {
+            name: device.txt.name.clone(),
+        });
+        let Some(ip) = device.preferred_addr() else {
+            self.emit(Event::ConnectFailed("電視沒有可用的位址".into()));
+            return None;
+        };
+        let addr = SocketAddr::new(ip, device.port);
+        let token = self.store.token(&device.txt.id);
+        let (pin_tx, mut pin_rx) = tokio::sync::mpsc::channel::<PinRequest>(1);
+        let fut = ControlSession::connect_with_pin(
+            addr,
+            self.local.clone(),
+            token.clone(),
+            SessionConfig::default(),
+            Some(pin_tx),
+        );
+        tokio::pin!(fut);
+        let mut reply: Option<tokio::sync::oneshot::Sender<Option<String>>> = None;
+        let result = loop {
+            tokio::select! {
+                res = &mut fut => break res,
+                Some(req) = pin_rx.recv() => {
+                    self.emit(Event::PinRequired { attempts_left: req.attempts_left, retry: req.retry });
+                    reply = Some(req.reply);
+                }
+                cmd = commands.recv_async() => match cmd {
+                    Ok(Command::SubmitPin(pin)) => {
+                        if let Some(r) = reply.take() {
+                            let _ = r.send(pin);
+                        }
+                    }
+                    // 換一台或取消：放棄這次連線，交回主迴圈處理。
+                    Ok(cmd @ (Command::Connect(_) | Command::Disconnect)) => {
+                        self.backlog.push_back(cmd);
+                        self.emit(Event::ConnectFailed("已取消".into()));
+                        return None;
+                    }
+                    Ok(other) => self.backlog.push_back(other),
+                    Err(_) => return None,
+                },
+            }
+        };
+        match result {
+            Ok(session) => {
+                // 電視發新的 Token 就更新；舊的不被接受時電視會重新配對。
+                self.store
+                    .set_token(&device.txt.id, session.token().map(str::to_string));
+                let name = session.peer().device_name.clone();
+                let (handle, events_rx) = session.split();
+                self.emit(Event::Connected { name });
+                Some(Active {
+                    handle,
+                    device,
+                    receiver_addr: addr,
+                    events: events_rx,
+                })
+            }
+            Err(e) => {
+                self.emit(Event::ConnectFailed(connect_error(&e)));
+                None
+            }
+        }
+    }
+
+    async fn tick(&mut self, _commands: &flume::Receiver<Command>) {
+        if let Some(a) = &self.active {
+            self.emit(Event::Latency(a.handle.rtt_ms()));
+        }
+        match &mut self.mirror {
+            MirrorState::Running(r) => {
+                if let Some(reason) = r.failure() {
+                    self.mirror.end(&self.active, Some(reason), &self.events);
+                } else {
+                    r.adapt_bitrate();
+                    let stats = r.stats();
+                    self.emit(Event::MirrorStats(stats));
+                }
+            }
+            MirrorState::Waiting(w) if w.since.elapsed() > Duration::from_secs(10) => {
+                self.mirror
+                    .fail(&self.active, "電視沒有回應鏡像請求", &self.events);
+            }
+            _ => {}
+        }
+        self.try_reconnect().await;
+    }
+
+    async fn try_reconnect(&mut self) {
+        let Some(r) = &mut self.reconnect else { return };
+        let now = Instant::now();
+        if now < r.next_try {
+            return;
+        }
+        if now > r.until {
+            self.reconnect = None;
+            self.emit(Event::Disconnected(
+                "連不回電視，請確認電視與電腦在同一個網路".into(),
+            ));
+            return;
+        }
+        r.next_try = now + RECONNECT_EVERY;
+        // 位址可能換了（例如路由器重新分配 IP），用最新掃描到的資訊。
+        let device = self
+            .devices
+            .get(&r.device.txt.id)
+            .cloned()
+            .unwrap_or_else(|| r.device.clone());
+        let Some(ip) = device.preferred_addr() else {
+            return;
+        };
+        let addr = SocketAddr::new(ip, device.port);
+        let token = self.store.token(&device.txt.id);
+        let config = SessionConfig {
+            handshake_timeout: Duration::from_secs(3),
+            ..SessionConfig::default()
+        };
+        // 重連不跳 PIN：Token 失效就停止，讓使用者自己重新連線。
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(5),
+            ControlSession::connect_with_pin(addr, self.local.clone(), token, config, None),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(session)) => {
+                let mirror = self.reconnect.take().and_then(|r| r.mirror);
+                self.store
+                    .set_token(&device.txt.id, session.token().map(str::to_string));
+                let name = session.peer().device_name.clone();
+                let (handle, events_rx) = session.split();
+                self.emit(Event::Connected { name });
+                let active = Active {
+                    handle,
+                    device,
+                    receiver_addr: addr,
+                    events: events_rx,
+                };
+                if let Some(settings) = mirror {
+                    self.mirror = request_mirror(&active, settings, &self.events);
+                }
+                self.active = Some(active);
+            }
+            Ok(Err(e @ (ControlError::PinRequired | ControlError::Rejected(_)))) => {
+                self.reconnect = None;
+                self.store.set_token(&device.txt.id, None);
+                self.emit(Event::Disconnected(connect_error(&e)));
+            }
+            Ok(Err(e)) => tracing::debug!(error = %e, "reconnect failed"),
+            Err(_) => tracing::debug!("reconnect timed out"),
+        }
+    }
+
+    async fn session_event(&mut self, ev: Option<SessionEvent>) {
+        match ev {
+            Some(SessionEvent::Message(ControlMessage::PlaybackStatus {
+                state,
+                position_ms,
+                duration_ms,
+                volume,
+            })) => self.emit(Event::Status {
+                state,
+                position_ms,
+                duration_ms,
+                volume,
+            }),
+            Some(SessionEvent::Message(ControlMessage::RequestIdr)) => {
+                if let MirrorState::Running(r) = &self.mirror {
+                    r.pipeline.request_keyframe();
+                }
+            }
+            Some(SessionEvent::Message(ControlMessage::MirrorFeedback { dropped_frames })) => {
+                if let MirrorState::Running(r) = &mut self.mirror {
+                    r.tv_dropped += u64::from(dropped_frames);
+                }
+            }
+            Some(SessionEvent::Message(ControlMessage::MirrorReady { media_port })) => {
+                let waiting = match std::mem::replace(&mut self.mirror, MirrorState::Idle) {
+                    MirrorState::Waiting(w) => Some(w),
+                    other => {
+                        self.mirror = other;
+                        None
+                    }
+                };
+                if let (Some(w), Some(a)) = (waiting, &self.active) {
+                    let addr = SocketAddr::new(a.receiver_addr.ip(), media_port);
+                    match start_running(w, addr).await {
+                        Ok((running, started)) => {
+                            self.emit(started);
+                            self.mirror = MirrorState::Running(running);
+                        }
+                        Err(e) => {
+                            a.handle.send(ControlMessage::StopMirror {
+                                reason: Some(e.clone()),
+                            });
+                            self.emit(Event::MirrorFailed(e));
+                        }
+                    }
+                }
+            }
+            Some(SessionEvent::Message(ControlMessage::StopMirror { reason })) => {
+                if !matches!(self.mirror, MirrorState::Idle) {
+                    tracing::info!(?reason, "receiver stopped mirroring");
+                    self.mirror.close();
+                    self.emit(Event::MirrorStopped("電視端結束了鏡像".into()));
+                }
+            }
+            Some(SessionEvent::Message(other)) => tracing::debug!(?other, "unhandled"),
+            Some(SessionEvent::Closed(reason)) => {
+                let mirror_settings = self.mirror.settings();
+                self.mirror.close();
+                let active = self.active.take();
+                if let Some(m) = &self.media {
+                    m.clear();
+                }
+                // 意外斷線（Wi-Fi 不穩、電視重開 App）：自動重連。電視主動說再見就不重連。
+                let unexpected =
+                    matches!(reason, CloseReason::HeartbeatTimeout | CloseReason::Io(_));
+                match active {
+                    Some(a) if unexpected => {
+                        self.emit(Event::Reconnecting {
+                            name: a.device.txt.name.clone(),
+                        });
+                        let now = Instant::now();
+                        self.reconnect = Some(Reconnect {
+                            device: a.device,
+                            until: now + RECONNECT_FOR,
+                            next_try: now + Duration::from_millis(500),
+                            mirror: mirror_settings,
+                        });
+                    }
+                    _ => {
+                        if mirror_settings.is_some() {
+                            self.emit(Event::MirrorStopped("與電視的連線中斷".into()));
+                        }
+                        self.emit(Event::Disconnected(close_reason(&reason)));
+                    }
+                }
+            }
+            None => self.active = None,
+        }
+    }
+}
+
+fn connect_error(e: &ControlError) -> String {
+    match e {
+        ControlError::PinRequired => "已取消輸入 PIN".into(),
+        ControlError::Rejected(r) if r == "wrong PIN" => "PIN 錯誤次數太多，電視拒絕了連線".into(),
+        ControlError::Rejected(_) => "電視拒絕了連線".into(),
+        ControlError::HandshakeTimeout => "電視沒有回應（是否沒有按允許？）".into(),
+        other => other.to_string(),
+    }
+}
+
+fn close_reason(reason: &CloseReason) -> String {
+    match reason {
+        CloseReason::PeerBye(Some(r)) if r.contains("replaced") => "電視改連到另一台裝置".into(),
+        CloseReason::PeerBye(_) => "電視結束了連線".into(),
+        CloseReason::HeartbeatTimeout => "電視沒有回應".into(),
+        CloseReason::Local => "已中斷連線".into(),
+        CloseReason::Io(e) => format!("連線中斷：{e}"),
+    }
+}
+
+async fn next_discovery(d: &mut Discovery) -> Option<DiscoveryEvent> {
     match d {
         Some((_, rx)) => rx.recv().await,
         None => std::future::pending().await,
@@ -318,42 +618,6 @@ async fn next_session(a: &mut Option<Active>) -> Option<SessionEvent> {
     match a {
         Some(a) => a.events.recv().await,
         None => std::future::pending().await,
-    }
-}
-
-async fn connect(
-    device: &DiscoveredDevice,
-    local: &PeerInfo,
-    events: &flume::Sender<Event>,
-) -> Option<Active> {
-    let _ = events.send(Event::Connecting {
-        name: device.txt.name.clone(),
-    });
-    let Some(ip) = device.preferred_addr() else {
-        let _ = events.send(Event::ConnectFailed("電視沒有可用的位址".into()));
-        return None;
-    };
-    let addr = SocketAddr::new(ip, device.port);
-    let config = SessionConfig {
-        // 電視端需要使用者按「允許」，交握等久一點。
-        handshake_timeout: Duration::from_secs(35),
-        ..SessionConfig::default()
-    };
-    match ControlSession::connect(addr, local.clone(), None, config).await {
-        Ok(session) => {
-            let name = session.peer().device_name.clone();
-            let (handle, events_rx) = session.split();
-            let _ = events.send(Event::Connected { name });
-            Some(Active {
-                handle,
-                receiver_addr: addr,
-                events: events_rx,
-            })
-        }
-        Err(e) => {
-            let _ = events.send(Event::ConnectFailed(e.to_string()));
-            None
-        }
     }
 }
 
@@ -375,7 +639,12 @@ struct Waiting {
 }
 
 struct Running {
+    settings: MirrorSettings,
     pipeline: Arc<VideoPipeline>,
+    bitrate: BitrateController,
+    /// 電視回報、還沒算進碼率控制的丟影格數。
+    tv_dropped: u64,
+    last_sink_dropped: u64,
     capture: Option<Capture>,
     audio: Option<LoopbackAudio>,
     sink: MediaSink,
@@ -396,6 +665,18 @@ impl Running {
         }
     }
 
+    /// 依丟包狀況調整碼率（規格書 3.3）。
+    fn adapt_bitrate(&mut self) {
+        let sink_dropped = self.sink.dropped_packets();
+        let congested = sink_dropped.saturating_sub(self.last_sink_dropped) + self.tv_dropped;
+        self.last_sink_dropped = sink_dropped;
+        self.tv_dropped = 0;
+        if let Some(bps) = self.bitrate.tick(Duration::from_secs(1), congested) {
+            tracing::info!(kbps = bps / 1000, "adjusting bitrate");
+            self.pipeline.set_bitrate(bps);
+        }
+    }
+
     fn stats(&mut self) -> MirrorStats {
         let now = Instant::now();
         let secs = now.duration_since(self.last_tick).as_secs_f32().max(0.001);
@@ -406,6 +687,7 @@ impl Running {
             mbps: (bytes - self.last_bytes) as f32 * 8.0 / 1_000_000.0 / secs,
             encode_ms: s.last_encode_us as f32 / 1000.0,
             dropped: self.sink.dropped_packets(),
+            bitrate_kbps: self.bitrate.current_bps() / 1000,
         };
         self.last_tick = now;
         self.last_frames = s.frames_encoded;
@@ -430,6 +712,15 @@ impl Running {
 }
 
 impl MirrorState {
+    /// 正在鏡像（或等電視準備）時的設定。
+    fn settings(&self) -> Option<MirrorSettings> {
+        match self {
+            MirrorState::Idle => None,
+            MirrorState::Waiting(w) => Some(w.settings),
+            MirrorState::Running(r) => Some(r.settings),
+        }
+    }
+
     /// 不通知電視，只在本機收尾。
     fn close(&mut self) {
         if let MirrorState::Running(r) = std::mem::replace(self, MirrorState::Idle) {
@@ -537,6 +828,7 @@ async fn start_running(w: Waiting, addr: SocketAddr) -> Result<(Running, Event),
         },
         None => None,
     };
+    let target = w.config.bitrate_bps;
     let started = Event::MirrorStarted {
         width: w.config.width,
         height: w.config.height,
@@ -545,7 +837,11 @@ async fn start_running(w: Waiting, addr: SocketAddr) -> Result<(Running, Event),
     };
     Ok((
         Running {
+            settings: w.settings,
             pipeline,
+            bitrate: BitrateController::new(target, MIN_BITRATE_BPS.min(target)),
+            tv_dropped: 0,
+            last_sink_dropped: 0,
             capture: Some(capture),
             audio,
             sink,

@@ -7925,6 +7925,8 @@ dependencies = [
  "gpui_platform",
  "raw-window-handle",
  "rfd",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
