@@ -1,0 +1,258 @@
+//! 控制通道訊息（規格書 5.1）。
+//!
+//! 線路格式：每則訊息為 `u32`（big-endian）長度前綴 + UTF-8 JSON 本文。
+//! JSON 以 `"type"` 欄位區分訊息種類，例如：
+//!
+//! ```json
+//! {"type":"PLAYBACK_CTRL","action":"SEEK","position_ms":90000}
+//! ```
+
+use serde::{Deserialize, Serialize};
+
+/// 單則控制訊息的最大長度，防止惡意或錯誤的長度欄位耗盡記憶體。
+pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
+
+/// 心跳間隔（規格書：每 3 秒一次）。
+pub const HEARTBEAT_INTERVAL_MS: u64 = 3_000;
+/// 心跳逾時（規格書：10 秒判定斷線）。
+pub const HEARTBEAT_TIMEOUT_MS: u64 = 10_000;
+
+/// 雙方在 HELLO / HELLO_ACK 交換的設備資訊。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub protocol_version: u32,
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    #[serde(default)]
+    pub max_res: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+/// 播放狀態，用於接收端回報進度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PlaybackState {
+    Idle,
+    Buffering,
+    Playing,
+    Paused,
+    Ended,
+    Error,
+}
+
+/// PLAYBACK_CTRL 的動作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PlaybackAction {
+    Play,
+    Pause,
+    Seek {
+        position_ms: u64,
+    },
+    Stop,
+    /// 0..=100
+    SetVolume {
+        volume: u8,
+    },
+}
+
+/// 控制通道上的所有訊息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ControlMessage {
+    /// 發送端連線後送出的第一則訊息。
+    Hello {
+        #[serde(flatten)]
+        peer: PeerInfo,
+        /// 先前配對取得的 Token（PIN 配對於 Phase 4 實作）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// 接收端對 HELLO 的回覆。
+    HelloAck {
+        #[serde(flatten)]
+        peer: PeerInfo,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// 開始即時鏡像（Phase 2）。
+    StartMirror {
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: VideoCodec,
+        bitrate_bps: u64,
+        /// 媒體通道的 TCP 埠。
+        media_port: u16,
+    },
+    /// 停止鏡像。
+    StopMirror,
+    /// 接收端要求補發關鍵幀。
+    RequestIdr,
+    /// 推送本地影片。
+    CastMedia {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle_url: Option<String>,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        /// 從哪個位置開始播放。
+        #[serde(default)]
+        start_position_ms: u64,
+    },
+    /// 遙控指令。
+    PlaybackCtrl(PlaybackAction),
+    /// 接收端回報播放進度（「即時同步播放進度」）。
+    PlaybackStatus {
+        state: PlaybackState,
+        position_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        volume: u8,
+    },
+    /// 心跳。
+    Heartbeat,
+    /// 主動結束連線。
+    Bye {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("control frame too large: {0} bytes (max {MAX_CONTROL_FRAME})")]
+    TooLarge(usize),
+    #[error("invalid control message: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl ControlMessage {
+    /// 編碼為含長度前綴的位元組。
+    pub fn encode_frame(&self) -> Result<Vec<u8>, FrameError> {
+        let body = serde_json::to_vec(self)?;
+        if body.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::TooLarge(body.len()));
+        }
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// 解碼 JSON 本文（不含長度前綴）。
+    pub fn decode_body(body: &[u8]) -> Result<Self, FrameError> {
+        Ok(serde_json::from_slice(body)?)
+    }
+}
+
+/// 檢查長度前綴是否合法。
+pub fn check_frame_len(len: u32) -> Result<usize, FrameError> {
+    let len = len as usize;
+    if len > MAX_CONTROL_FRAME {
+        Err(FrameError::TooLarge(len))
+    } else {
+        Ok(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> PeerInfo {
+        PeerInfo {
+            protocol_version: 1,
+            device_id: "id-1".into(),
+            device_name: "Test".into(),
+            codecs: vec!["h264".into()],
+            max_res: "1920x1080@60".into(),
+        }
+    }
+
+    #[test]
+    fn json_shape_is_stable() {
+        let msg = ControlMessage::PlaybackCtrl(PlaybackAction::Seek {
+            position_ms: 90_000,
+        });
+        assert_eq!(
+            serde_json::to_string(&msg).unwrap(),
+            r#"{"type":"PLAYBACK_CTRL","action":"SEEK","position_ms":90000}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::Heartbeat).unwrap(),
+            r#"{"type":"HEARTBEAT"}"#
+        );
+        let hello = ControlMessage::Hello {
+            peer: peer(),
+            token: None,
+        };
+        let v: serde_json::Value = serde_json::to_value(&hello).unwrap();
+        assert_eq!(v["type"], "HELLO");
+        assert_eq!(v["device_name"], "Test");
+    }
+
+    #[test]
+    fn frame_roundtrip() {
+        let msgs = vec![
+            ControlMessage::Hello {
+                peer: peer(),
+                token: Some("t".into()),
+            },
+            ControlMessage::HelloAck {
+                peer: peer(),
+                accepted: true,
+                token: None,
+                reason: None,
+            },
+            ControlMessage::StartMirror {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: VideoCodec::H264,
+                bitrate_bps: 12_000_000,
+                media_port: 5000,
+            },
+            ControlMessage::RequestIdr,
+            ControlMessage::CastMedia {
+                url: "http://192.168.1.2:8080/media/abc".into(),
+                subtitle_url: Some("http://192.168.1.2:8080/media/def".into()),
+                title: "movie.mkv".into(),
+                duration_ms: None,
+                start_position_ms: 0,
+            },
+            ControlMessage::PlaybackCtrl(PlaybackAction::SetVolume { volume: 40 }),
+            ControlMessage::PlaybackStatus {
+                state: PlaybackState::Playing,
+                position_ms: 1000,
+                duration_ms: Some(5000),
+                volume: 40,
+            },
+            ControlMessage::Heartbeat,
+            ControlMessage::Bye { reason: None },
+        ];
+        for msg in msgs {
+            let frame = msg.encode_frame().unwrap();
+            let len = u32::from_be_bytes(frame[..4].try_into().unwrap());
+            assert_eq!(check_frame_len(len).unwrap(), frame.len() - 4);
+            assert_eq!(ControlMessage::decode_body(&frame[4..]).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_len() {
+        assert!(check_frame_len(MAX_CONTROL_FRAME as u32 + 1).is_err());
+    }
+}

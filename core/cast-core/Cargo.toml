@@ -1,0 +1,22 @@
+[package]
+name = "cast-core"
+description = "TVLinkIn shared core: LAN discovery, control channel, media channel, HTTP Range media server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cast-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+mdns-sd = "0.23"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["fs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"

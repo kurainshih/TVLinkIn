@@ -1,0 +1,269 @@
+package com.tvlinkin.tv
+
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import java.net.Inet4Address
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import uniffi.cast_ffi.CastReceiver
+import uniffi.cast_ffi.CastRequest
+import uniffi.cast_ffi.PlayerState
+import uniffi.cast_ffi.ReceiverConfig
+import uniffi.cast_ffi.ReceiverListener
+import uniffi.cast_ffi.RemoteCommand
+import uniffi.cast_ffi.SenderInfo
+
+/** 電視端畫面狀態。 */
+data class ReceiverUiState(
+    val deviceName: String = "",
+    val ipAddress: String? = null,
+    val controlPort: Int = 0,
+    val connectedSender: String? = null,
+    val pendingRequest: PendingRequest? = null,
+    val nowPlaying: String? = null,
+    val error: String? = null,
+)
+
+data class PendingRequest(val id: ULong, val senderName: String, val address: String)
+
+/**
+ * 把 Rust 核心（[CastReceiver]）與 Media3 播放器接在一起。
+ *
+ * Rust 回呼在背景執行緒，這裡一律切回主執行緒再碰 UI 與 ExoPlayer。
+ */
+class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListener {
+
+    private val _state = MutableStateFlow(ReceiverUiState())
+    val state: StateFlow<ReceiverUiState> = _state.asStateFlow()
+
+    val player: ExoPlayer = ExoPlayer.Builder(app).build().apply {
+        addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) = reportStatus()
+            override fun onIsPlayingChanged(isPlaying: Boolean) = reportStatus()
+            override fun onPlayerError(error: PlaybackException) {
+                Log.w(TAG, "playback error", error)
+                _state.update { it.copy(error = "無法播放：${error.errorCodeName}") }
+                reportStatus()
+            }
+        })
+    }
+
+    private var receiver: CastReceiver? = null
+    private val multicastLock: WifiManager.MulticastLock =
+        (app.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createMulticastLock("tvlinkin-mdns")
+            .apply { setReferenceCounted(false) }
+
+    init {
+        start()
+        // 播放中每秒回報一次進度（規格書 3.3「即時同步播放進度」）。
+        viewModelScope.launch {
+            while (isActive) {
+                delay(1_000)
+                if (player.isPlaying) reportStatus()
+            }
+        }
+    }
+
+    private fun start() {
+        val app = getApplication<Application>()
+        val name = deviceName(app)
+        multicastLock.acquire()
+        try {
+            val r = CastReceiver(
+                ReceiverConfig(
+                    deviceId = deviceId(app),
+                    deviceName = name,
+                    codecs = listOf("h264", "hevc", "aac", "opus"),
+                    maxRes = "3840x2160@60",
+                    controlPort = 0u,
+                    advertise = true,
+                ),
+                this,
+            )
+            receiver = r
+            _state.update {
+                it.copy(
+                    deviceName = name,
+                    ipAddress = localIpv4(app),
+                    controlPort = r.controlPort().toInt(),
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "failed to start receiver", e)
+            _state.update { it.copy(deviceName = name, error = "無法啟動接收服務：${e.message}") }
+        }
+    }
+
+    // ---- 使用者操作 ----
+
+    fun respondToRequest(accept: Boolean) {
+        val pending = _state.value.pendingRequest ?: return
+        _state.update { it.copy(pendingRequest = null) }
+        receiver?.respondConnection(pending.id, accept)
+    }
+
+    fun stopPlayback() {
+        player.stop()
+        player.clearMediaItems()
+        _state.update { it.copy(nowPlaying = null) }
+        reportStatus()
+    }
+
+    fun disconnect() {
+        stopPlayback()
+        receiver?.disconnect()
+    }
+
+    // ---- ReceiverListener（背景執行緒） ----
+
+    override fun onConnectionRequest(requestId: ULong, sender: SenderInfo) {
+        onMain {
+            _state.update {
+                it.copy(pendingRequest = PendingRequest(requestId, sender.deviceName, sender.address))
+            }
+        }
+    }
+
+    override fun onConnected(sender: SenderInfo) {
+        onMain { _state.update { it.copy(connectedSender = sender.deviceName, error = null) } }
+    }
+
+    override fun onCastMedia(request: CastRequest) {
+        onMain { play(request) }
+    }
+
+    override fun onRemoteCommand(command: RemoteCommand) {
+        onMain {
+            when (command) {
+                is RemoteCommand.Play -> player.play()
+                is RemoteCommand.Pause -> player.pause()
+                is RemoteCommand.Seek -> player.seekTo(command.positionMs.toLong())
+                is RemoteCommand.Stop -> stopPlayback()
+                is RemoteCommand.SetVolume -> player.volume = command.volume.toInt() / 100f
+            }
+            reportStatus()
+        }
+    }
+
+    override fun onDisconnected(reason: String) {
+        onMain {
+            Log.i(TAG, "sender disconnected: $reason")
+            stopPlayback()
+            _state.update { it.copy(connectedSender = null, pendingRequest = null) }
+        }
+    }
+
+    // ---- 內部 ----
+
+    private fun play(request: CastRequest) {
+        val item = MediaItem.Builder()
+            .setUri(request.url)
+            .setMediaMetadata(
+                androidx.media3.common.MediaMetadata.Builder().setTitle(request.title).build()
+            )
+            .apply {
+                request.subtitleUrl?.let { url ->
+                    setSubtitleConfigurations(
+                        listOf(
+                            MediaItem.SubtitleConfiguration.Builder(Uri.parse(url))
+                                .setMimeType(subtitleMime(url))
+                                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                                .build()
+                        )
+                    )
+                }
+            }
+            .build()
+        player.setMediaItem(item, request.startPositionMs.toLong())
+        player.prepare()
+        player.playWhenReady = true
+        _state.update { it.copy(nowPlaying = request.title, error = null) }
+    }
+
+    private fun reportStatus() {
+        val r = receiver ?: return
+        val state = when {
+            player.playerError != null -> PlayerState.ERROR
+            player.playbackState == Player.STATE_IDLE -> PlayerState.IDLE
+            player.playbackState == Player.STATE_BUFFERING -> PlayerState.BUFFERING
+            player.playbackState == Player.STATE_ENDED -> PlayerState.ENDED
+            player.isPlaying -> PlayerState.PLAYING
+            else -> PlayerState.PAUSED
+        }
+        val duration = player.duration.takeIf { it != C.TIME_UNSET && it >= 0 }?.toULong()
+        r.reportStatus(
+            state,
+            player.currentPosition.coerceAtLeast(0).toULong(),
+            duration,
+            (player.volume * 100).toInt().coerceIn(0, 100).toUByte(),
+        )
+    }
+
+    private fun onMain(block: () -> Unit) {
+        viewModelScope.launch(Dispatchers.Main) { block() }
+    }
+
+    override fun onCleared() {
+        receiver?.shutdown()
+        receiver?.destroy()
+        receiver = null
+        player.release()
+        multicastLock.release()
+    }
+
+    companion object {
+        private const val TAG = "TVLinkIn"
+
+        private fun subtitleMime(url: String): String = when {
+            url.endsWith(".srt", ignoreCase = true) -> MimeTypes.APPLICATION_SUBRIP
+            url.endsWith(".ass", ignoreCase = true) || url.endsWith(".ssa", ignoreCase = true) ->
+                MimeTypes.TEXT_SSA
+            url.endsWith(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
+            else -> MimeTypes.APPLICATION_SUBRIP
+        }
+
+        /** 第一次啟動時產生並保存設備 ID。 */
+        private fun deviceId(context: Context): String {
+            val prefs = context.getSharedPreferences("tvlinkin", Context.MODE_PRIVATE)
+            return prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
+                prefs.edit().putString("device_id", it).apply()
+            }
+        }
+
+        private fun deviceName(context: Context): String =
+            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+                ?.takeIf { it.isNotBlank() }
+                ?: Build.MODEL
+
+        private fun localIpv4(context: Context): String? {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+            val props = cm.getLinkProperties(cm.activeNetwork) ?: return null
+            return props.linkAddresses
+                .map { it.address }
+                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress
+        }
+    }
+}

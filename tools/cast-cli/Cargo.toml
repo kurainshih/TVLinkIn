@@ -1,0 +1,18 @@
+[package]
+name = "cast-cli"
+description = "TVLinkIn developer CLI: scan, fake receiver, and cast from a terminal"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "lancast"
+path = "src/main.rs"
+
+[dependencies]
+cast-core.workspace = true
+cast-protocol.workspace = true
+tokio = { workspace = true, features = ["io-std", "signal"] }
+uuid.workspace = true
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
