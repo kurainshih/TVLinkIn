@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 cast-core.workspace = true
 cast-protocol.workspace = true
+cast-mirror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -28,3 +29,6 @@ gpui-component = "=1.0.0"
 tray-icon = "0.28"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# 第二階段：螢幕 / 視窗擷取（Windows Graphics Capture）與系統聲音（WASAPI loopback）。
+windows-capture = "2.0.1"
+cpal = "0.18"

@@ -4,6 +4,7 @@ pub mod control;
 pub mod discovery;
 pub mod media;
 pub mod media_server;
+pub mod mirror;
 pub mod net;
 
 pub use cast_protocol as protocol;

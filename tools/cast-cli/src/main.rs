@@ -4,18 +4,28 @@
 //! lancast scan                       # 掃描區網內的接收端
 //! lancast receive --name "測試電視"   # 假裝成電視（印出收到的指令、模擬播放進度）
 //! lancast cast movie.mkv --sub movie.srt [--to 名稱或ID | --addr 192.168.1.20:47000]
+//! lancast mirror [--to …| --addr …]  # 用測試畫面與測試音測試即時鏡像
 //! ```
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cast_core::casting::prepare_cast;
 use cast_core::control::{ControlListener, ControlSession, SessionConfig, SessionEvent};
 use cast_core::discovery::{Advertiser, Browser, DiscoveredDevice, DiscoveryEvent};
 use cast_core::media_server::MediaServer;
-use cast_protocol::control::{ControlMessage, PeerInfo, PlaybackAction, PlaybackState};
+use cast_core::mirror::{MediaSink, MirrorListener};
+use cast_mirror::audio::AudioPacketizer;
+use cast_mirror::pattern::TestPattern;
+use cast_mirror::pipeline::VideoPipeline;
+use cast_mirror::video::VideoConfig;
+use cast_mirror::Clock;
+use cast_protocol::control::{ControlMessage, PeerInfo, PlaybackAction, PlaybackState, VideoCodec};
 use cast_protocol::discovery::DeviceTxt;
+use cast_protocol::media::{StreamType, FLAG_KEYFRAME};
 use cast_protocol::PROTOCOL_VERSION;
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -44,6 +54,9 @@ enum Cmd {
         /// 不廣播 mDNS（只用 --addr 連線測試）。
         #[arg(long)]
         no_mdns: bool,
+        /// 鏡像時把收到的 H.264 寫進這個檔案（可用 ffplay 播放）。
+        #[arg(long)]
+        dump: Option<PathBuf>,
     },
     /// 推送本地影片並進入遙控模式。
     Cast {
@@ -57,6 +70,27 @@ enum Cmd {
         /// 直接指定接收端位址，略過 mDNS。
         #[arg(long)]
         addr: Option<SocketAddr>,
+    },
+    /// 用測試畫面（與 440Hz 測試音）測試即時鏡像。
+    Mirror {
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        addr: Option<SocketAddr>,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// 位元率（kbps）。
+        #[arg(long, default_value_t = 4000)]
+        kbps: u32,
+        /// 傳送秒數，0 表示直到 Ctrl+C。
+        #[arg(long, default_value_t = 0)]
+        secs: u64,
+        #[arg(long)]
+        no_audio: bool,
     },
 }
 
@@ -73,13 +107,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             name,
             port,
             no_mdns,
-        } => receive(name, port, no_mdns).await,
+            dump,
+        } => receive(name, port, no_mdns, dump).await,
         Cmd::Cast {
             file,
             sub,
             to,
             addr,
         } => cast(file, sub, to, addr).await,
+        Cmd::Mirror {
+            to,
+            addr,
+            width,
+            height,
+            fps,
+            kbps,
+            secs,
+            no_audio,
+        } => {
+            mirror(
+                to,
+                addr,
+                VideoConfig {
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps: kbps * 1000,
+                },
+                secs,
+                !no_audio,
+            )
+            .await
+        }
     }
 }
 
@@ -124,7 +183,12 @@ fn print_device(d: &DiscoveredDevice) {
     );
 }
 
-async fn receive(name: String, port: u16, no_mdns: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn receive(
+    name: String,
+    port: u16,
+    no_mdns: bool,
+    dump: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let me = local_peer(&name);
     let listener = ControlListener::bind(("0.0.0.0", port), SessionConfig::default()).await?;
     let port = listener.local_addr()?.port();
@@ -158,13 +222,15 @@ async fn receive(name: String, port: u16, no_mdns: bool) -> Result<(), Box<dyn s
         let session = incoming
             .accept(me.clone(), Some(uuid::Uuid::new_v4().to_string()))
             .await?;
-        run_fake_player(session).await;
+        run_fake_player(session, dump.clone()).await;
     }
 }
 
 /// 模擬播放器狀態：每秒回報一次進度。
-async fn run_fake_player(session: ControlSession) {
+async fn run_fake_player(session: ControlSession, dump: Option<PathBuf>) {
+    let sender_ip = session.peer_addr().ip();
     let (handle, mut events) = session.split();
+    let mut mirror: Option<tokio::task::JoinHandle<()>> = None;
     let mut state = PlaybackState::Idle;
     let mut position_ms: u64 = 0;
     let mut volume: u8 = 50;
@@ -200,9 +266,34 @@ async fn run_fake_player(session: ControlSession) {
                     }
                     report(state, position_ms, volume);
                 }
+                Some(SessionEvent::Message(ControlMessage::StartMirror { width, height, fps, codec, bitrate_bps, audio })) => {
+                    println!("⧉ 開始鏡像 {width}x{height}@{fps} {codec:?} {} kbps，聲音：{audio:?}", bitrate_bps / 1000);
+                    if let Some(old) = mirror.take() {
+                        old.abort();
+                    }
+                    match MirrorListener::bind().await.and_then(|l| Ok((l.port()?, l))) {
+                        Ok((media_port, listener)) => {
+                            handle.send(ControlMessage::MirrorReady { media_port });
+                            mirror = Some(tokio::spawn(count_mirror(listener, sender_ip, dump.clone())));
+                        }
+                        Err(e) => {
+                            println!("無法開啟媒體埠：{e}");
+                            handle.send(ControlMessage::StopMirror { reason: Some(e.to_string()) });
+                        }
+                    }
+                }
+                Some(SessionEvent::Message(ControlMessage::StopMirror { reason })) => {
+                    println!("⧉ 發送端停止鏡像：{reason:?}");
+                    if let Some(old) = mirror.take() {
+                        old.abort();
+                    }
+                }
                 Some(SessionEvent::Message(other)) => println!("收到：{other:?}"),
                 Some(SessionEvent::Closed(reason)) => {
                     println!("連線結束：{reason:?}");
+                    if let Some(old) = mirror.take() {
+                        old.abort();
+                    }
                     return;
                 }
                 None => return,
@@ -245,15 +336,7 @@ async fn cast(
     to: Option<String>,
     addr: Option<SocketAddr>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let addr = match addr {
-        Some(a) => a,
-        None => {
-            let d = pick_receiver(to).await?;
-            print_device(&d);
-            let ip = d.preferred_addr().ok_or("接收端沒有可用位址")?;
-            SocketAddr::new(ip, d.port)
-        }
-    };
+    let addr = resolve_addr(to, addr).await?;
 
     let me = local_peer("lancast CLI");
     let mut session = ControlSession::connect(addr, me, None, SessionConfig::default()).await?;
@@ -306,6 +389,235 @@ async fn cast(
     }
     session.handle().close(None);
     // 讓 BYE 有機會送出。
+    let _ = tokio::time::timeout(Duration::from_millis(500), session.next_event()).await;
+    Ok(())
+}
+
+/// 假電視的鏡像接收：每秒印出收到的影格數與流量。
+async fn count_mirror(listener: MirrorListener, sender: IpAddr, dump: Option<PathBuf>) {
+    use tokio::io::AsyncWriteExt;
+    let mut source = match listener.accept_from(sender, Duration::from_secs(10)).await {
+        Ok(s) => s,
+        Err(e) => {
+            println!("發送端沒有連上媒體通道：{e}");
+            return;
+        }
+    };
+    let mut file = match &dump {
+        Some(p) => match tokio::fs::File::create(p).await {
+            Ok(f) => Some(f),
+            Err(e) => {
+                println!("無法建立 {}：{e}", p.display());
+                None
+            }
+        },
+        None => None,
+    };
+    let (mut video, mut keys, mut audio, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    let mut last = Instant::now();
+    loop {
+        match source.next().await {
+            Ok(Some(packet)) => {
+                bytes += packet.payload.len() as u64;
+                match packet.stream_type {
+                    StreamType::Video => {
+                        video += 1;
+                        if packet.flags & FLAG_KEYFRAME != 0 {
+                            keys += 1;
+                        }
+                        if let Some(f) = file.as_mut() {
+                            if let Err(e) = f.write_all(&packet.payload).await {
+                                println!("寫檔失敗：{e}");
+                                file = None;
+                            }
+                        }
+                    }
+                    StreamType::Audio => audio += 1,
+                }
+            }
+            Ok(None) => {
+                println!("鏡像結束：影像 {video} 包（關鍵影格 {keys}），聲音 {audio} 包");
+                break;
+            }
+            Err(e) => {
+                println!("媒體通道錯誤：{e}");
+                break;
+            }
+        }
+        if last.elapsed() >= Duration::from_secs(1) {
+            println!(
+                "  影像 {video} 包（關鍵影格 {keys}）、聲音 {audio} 包、{:.1} Mbit/s",
+                bytes as f64 * 8.0 / 1_000_000.0 / last.elapsed().as_secs_f64()
+            );
+            bytes = 0;
+            last = Instant::now();
+        }
+    }
+    if let Some(mut f) = file {
+        let _ = f.flush().await;
+    }
+}
+
+async fn resolve_addr(
+    to: Option<String>,
+    addr: Option<SocketAddr>,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    Ok(match addr {
+        Some(a) => a,
+        None => {
+            let d = pick_receiver(to).await?;
+            print_device(&d);
+            let ip = d.preferred_addr().ok_or("接收端沒有可用位址")?;
+            SocketAddr::new(ip, d.port)
+        }
+    })
+}
+
+async fn mirror(
+    to: Option<String>,
+    addr: Option<SocketAddr>,
+    config: VideoConfig,
+    secs: u64,
+    with_audio: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = resolve_addr(to, addr).await?;
+    let mut session = ControlSession::connect(
+        addr,
+        local_peer("lancast CLI"),
+        None,
+        SessionConfig::default(),
+    )
+    .await?;
+    println!("已連線到「{}」", session.peer().device_name);
+
+    let clock = Clock::start();
+    let audio_packetizer = with_audio.then(|| AudioPacketizer::new(48_000, 2, clock));
+    session.send(ControlMessage::StartMirror {
+        width: config.width,
+        height: config.height,
+        fps: config.fps,
+        codec: VideoCodec::H264,
+        bitrate_bps: config.bitrate_bps as u64,
+        audio: audio_packetizer.as_ref().map(|a| a.format()),
+    });
+    let media_port = loop {
+        match tokio::time::timeout(Duration::from_secs(10), session.next_event()).await {
+            Ok(Some(SessionEvent::Message(ControlMessage::MirrorReady { media_port }))) => {
+                break media_port
+            }
+            Ok(Some(SessionEvent::Message(ControlMessage::StopMirror { reason }))) => {
+                return Err(format!("電視拒絕鏡像：{reason:?}").into())
+            }
+            Ok(Some(SessionEvent::Message(_))) => continue,
+            Ok(Some(SessionEvent::Closed(reason))) => {
+                return Err(format!("連線結束：{reason:?}").into())
+            }
+            Ok(None) => return Err("連線結束".into()),
+            Err(_) => return Err("10 秒內沒有收到 MIRROR_READY".into()),
+        }
+    };
+    let sink = MediaSink::connect(SocketAddr::new(addr.ip(), media_port)).await?;
+    println!("媒體通道已連線（埠 {media_port}），Ctrl+C 結束");
+
+    let pipeline = VideoPipeline::start(config, sink.clone(), clock)?;
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 測試畫面：依目標 FPS 產生。
+    let frames = {
+        let stop = stop.clone();
+        let pipeline_frames = Arc::new(pipeline);
+        let p = pipeline_frames.clone();
+        let (w, h, fps) = (config.width, config.height, config.fps.max(1));
+        let t = std::thread::spawn(move || {
+            let mut pattern = TestPattern::new(w, h);
+            let period = Duration::from_secs_f64(1.0 / fps as f64);
+            let mut next = Instant::now();
+            while !stop.load(Ordering::Relaxed) && !p.is_closed() {
+                let frame = pattern.next_frame();
+                p.submit_bgra(frame, w, h, w as usize * 4);
+                next += period;
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        });
+        (t, pipeline_frames)
+    };
+
+    // 440Hz 測試音，每 10 ms 一包。
+    let audio_thread = audio_packetizer.map(|mut packetizer| {
+        let stop = stop.clone();
+        let sink = sink.clone();
+        std::thread::spawn(move || {
+            let mut phase = 0f32;
+            let step = 440.0 * std::f32::consts::TAU / 48_000.0;
+            let mut buf = vec![0f32; 480 * 2];
+            let mut next = Instant::now();
+            while !stop.load(Ordering::Relaxed) && !sink.is_closed() {
+                for pair in buf.chunks_mut(2) {
+                    let v = phase.sin() * 0.2;
+                    pair[0] = v;
+                    pair[1] = v;
+                    phase = (phase + step) % std::f32::consts::TAU;
+                }
+                packetizer.push_f32(&buf, &sink);
+                next += Duration::from_millis(10);
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        })
+    });
+
+    let deadline = async {
+        if secs == 0 {
+            std::future::pending::<()>().await
+        } else {
+            tokio::time::sleep(Duration::from_secs(secs)).await
+        }
+    };
+    tokio::pin!(deadline);
+    let mut report = tokio::time::interval(Duration::from_secs(1));
+    let mut last_bytes = 0u64;
+    let reason = loop {
+        tokio::select! {
+            _ = &mut deadline => break "時間到".to_string(),
+            _ = tokio::signal::ctrl_c() => break "Ctrl+C".to_string(),
+            _ = report.tick() => {
+                let stats = frames.1.stats();
+                let sent = sink.sent_bytes();
+                println!(
+                    "  已編碼 {} 張，編碼 {:.1} ms，{:.1} Mbit/s，丟棄 {} 包",
+                    stats.frames_encoded,
+                    stats.last_encode_us as f64 / 1000.0,
+                    (sent - last_bytes) as f64 * 8.0 / 1_000_000.0,
+                    sink.dropped_packets()
+                );
+                last_bytes = sent;
+                if sink.is_closed() { break "媒體通道中斷".to_string(); }
+            }
+            ev = session.next_event() => match ev {
+                Some(SessionEvent::Message(ControlMessage::RequestIdr)) => frames.1.request_keyframe(),
+                Some(SessionEvent::Message(ControlMessage::StopMirror { reason })) => {
+                    break format!("電視停止鏡像：{reason:?}");
+                }
+                Some(SessionEvent::Message(_)) => {}
+                Some(SessionEvent::Closed(reason)) => break format!("連線結束：{reason:?}"),
+                None => break "連線結束".to_string(),
+            },
+        }
+    };
+    println!("停止：{reason}");
+    stop.store(true, Ordering::Relaxed);
+    let _ = frames.0.join();
+    if let Some(t) = audio_thread {
+        let _ = t.join();
+    }
+    if let Ok(pipeline) = Arc::try_unwrap(frames.1) {
+        pipeline.stop();
+    }
+    session.send(ControlMessage::StopMirror { reason: None });
+    session.handle().close(None);
     let _ = tokio::time::timeout(Duration::from_millis(500), session.next_event()).await;
     Ok(())
 }

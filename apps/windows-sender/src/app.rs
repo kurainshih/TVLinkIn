@@ -6,17 +6,45 @@ use cast_core::discovery::DiscoveredDevice;
 use cast_protocol::control::{PlaybackAction, PlaybackState};
 use gpui::{
     div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, ExternalPaths,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _};
 
-use crate::bridge::{Bridge, Command, Event};
+use crate::bridge::{Bridge, Command, Event, MirrorSettings, MirrorStats};
+use crate::capture::{self, SourceId, SourceInfo};
+
+/// 解析度選項：名稱與最大寬高（依來源比例縮小，不放大）。
+const RESOLUTIONS: &[(&str, u32, u32)] = &[
+    ("720p", 1280, 720),
+    ("1080p", 1920, 1080),
+    ("1440p", 2560, 1440),
+];
+const FPS_OPTIONS: &[u32] = &[30, 60];
+const DEFAULT_BITRATE_MBPS: f32 = 8.;
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "m4v", "webm", "avi", "ts", "m2ts"];
 const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Mirror,
+    Cast,
+}
+
+#[derive(Clone, PartialEq)]
+enum MirrorPhase {
+    Idle,
+    Starting,
+    Running {
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio: bool,
+    },
+}
 
 #[derive(Clone, PartialEq)]
 enum Link {
@@ -40,6 +68,15 @@ pub struct SenderApp {
     seek: Entity<SliderState>,
     seeking: bool,
     volume: Entity<SliderState>,
+    tab: Tab,
+    sources: Vec<SourceInfo>,
+    source: Option<SourceId>,
+    resolution: usize,
+    fps: u32,
+    with_audio: bool,
+    bitrate: Entity<SliderState>,
+    mirror: MirrorPhase,
+    mirror_stats: Option<MirrorStats>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,6 +97,14 @@ impl SenderApp {
                 .default_value(50.)
         });
 
+        let bitrate = cx.new(|_| {
+            SliderState::new()
+                .min(2.)
+                .max(30.)
+                .step(1.)
+                .default_value(DEFAULT_BITRATE_MBPS)
+        });
+
         let subscriptions = vec![
             cx.subscribe_in(&seek, window, |this, _, ev: &SliderEvent, _, _| match ev {
                 SliderEvent::Change(_) => this.seeking = true,
@@ -73,6 +118,15 @@ impl SenderApp {
                 if let SliderEvent::Release(v) = ev {
                     let volume = v.end().clamp(0., 100.) as u8;
                     this.send(Command::Playback(PlaybackAction::SetVolume { volume }));
+                }
+            }),
+            cx.subscribe_in(&bitrate, window, |this, _, ev: &SliderEvent, _, cx| {
+                if let SliderEvent::Release(_) = ev {
+                    // 鏡像中直接套用新的碼率。
+                    if matches!(this.mirror, MirrorPhase::Running { .. }) {
+                        this.send(Command::MirrorBitrate(this.bitrate_kbps(cx)));
+                    }
+                    cx.notify();
                 }
             }),
         ];
@@ -106,8 +160,56 @@ impl SenderApp {
             seek,
             seeking: false,
             volume,
+            tab: Tab::Mirror,
+            sources: Vec::new(),
+            source: None,
+            resolution: 1,
+            fps: 30,
+            with_audio: true,
+            bitrate,
+            mirror: MirrorPhase::Idle,
+            mirror_stats: None,
             _subscriptions: subscriptions,
         }
+        .with_sources()
+    }
+
+    fn with_sources(mut self) -> Self {
+        self.refresh_sources();
+        self
+    }
+
+    /// 重新列出螢幕與視窗；原本選的若還在就保留。
+    fn refresh_sources(&mut self) {
+        self.sources = capture::list_sources();
+        if !self
+            .source
+            .is_some_and(|id| self.sources.iter().any(|s| s.id == id))
+        {
+            self.source = self.sources.first().map(|s| s.id);
+        }
+    }
+
+    fn bitrate_kbps(&self, cx: &Context<Self>) -> u32 {
+        (self.bitrate.read(cx).value().end().clamp(1., 100.) * 1000.) as u32
+    }
+
+    fn start_mirror(&mut self, cx: &Context<Self>) {
+        let Some(source) = self.source else {
+            self.notice = Some("請先選擇要鏡像的螢幕或視窗".into());
+            return;
+        };
+        let (_, max_width, max_height) = RESOLUTIONS[self.resolution];
+        self.notice = None;
+        self.mirror = MirrorPhase::Starting;
+        self.send(Command::StartMirror(MirrorSettings {
+            source,
+            max_width,
+            max_height,
+            fps: self.fps,
+            bitrate_kbps: self.bitrate_kbps(cx),
+            audio: self.with_audio,
+        }));
     }
 
     fn send(&self, cmd: Command) {
@@ -140,6 +242,8 @@ impl SenderApp {
             }
             Event::Disconnected(reason) => {
                 self.link = Link::Idle;
+                self.mirror = MirrorPhase::Idle;
+                self.mirror_stats = None;
                 self.now_playing = None;
                 self.state = PlaybackState::Idle;
                 self.notice = Some(format!("已中斷連線（{reason}）").into());
@@ -147,6 +251,38 @@ impl SenderApp {
             Event::CastStarted { title } => {
                 self.now_playing = Some(title);
                 self.notice = None;
+            }
+            Event::MirrorPending => {
+                self.mirror = MirrorPhase::Starting;
+                self.mirror_stats = None;
+            }
+            Event::MirrorStarted {
+                width,
+                height,
+                fps,
+                audio,
+            } => {
+                self.mirror = MirrorPhase::Running {
+                    width,
+                    height,
+                    fps,
+                    audio,
+                };
+                self.notice = (self.with_audio && !audio)
+                    .then(|| "畫面已開始鏡像，但無法錄到電腦的聲音".into());
+                // 推送影片會被鏡像取代。
+                self.now_playing = None;
+            }
+            Event::MirrorStats(stats) => self.mirror_stats = Some(stats),
+            Event::MirrorStopped(reason) => {
+                self.mirror = MirrorPhase::Idle;
+                self.mirror_stats = None;
+                self.notice = Some(reason.into());
+            }
+            Event::MirrorFailed(e) => {
+                self.mirror = MirrorPhase::Idle;
+                self.mirror_stats = None;
+                self.notice = Some(format!("無法鏡像：{e}").into());
             }
             Event::CastFailed(e) => self.notice = Some(format!("無法推送影片：{e}").into()),
             Event::Status {
@@ -299,6 +435,231 @@ impl SenderApp {
             })
     }
 
+    /// 右側：連線狀態、分頁（螢幕鏡像 / 推送影片）與內容。
+    fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let tab = self.tab;
+        let tab_button = |id: &'static str, label: &'static str, which: Tab| {
+            Button::new(id)
+                .label(label)
+                .when(tab == which, |b| b.primary())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = which;
+                    if which == Tab::Mirror {
+                        this.refresh_sources();
+                    }
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .flex_1()
+            .h_full()
+            .p_4()
+            .gap_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(tab_button("tab-mirror", "螢幕鏡像", Tab::Mirror))
+                            .child(tab_button("tab-cast", "推送影片", Tab::Cast)),
+                    )
+                    .child(div().text_sm().text_color(muted).child(match &self.link {
+                        Link::Idle => "尚未連線".to_string(),
+                        Link::Connecting(n) => format!("正在連線「{n}」…"),
+                        Link::Connected(n) => {
+                            format!("已連線「{n}」 · {}", latency_label(self.latency_ms))
+                        }
+                    })),
+            )
+            .when_some(self.notice.clone(), |el, n| {
+                el.child(div().text_sm().text_color(danger).child(n))
+            })
+            .map(|el| match tab {
+                Tab::Mirror => el.child(self.render_mirror(cx).into_any_element()),
+                Tab::Cast => el.child(self.render_cast(cx).into_any_element()),
+            })
+    }
+
+    /// 規格書 4.2「鏡像設定區」：來源、解析度、FPS、編碼、碼率。
+    fn render_mirror(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let connected = matches!(self.link, Link::Connected(_));
+        let busy = self.mirror != MirrorPhase::Idle;
+        let bitrate_mbps = self.bitrate.read(cx).value().end().round() as u32;
+
+        let row = |label: &'static str| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().w(px(72.)).text_sm().text_color(muted).child(label))
+        };
+
+        let sources = v_flex()
+            .id("mirror-sources")
+            .h(px(180.))
+            .overflow_y_scroll()
+            .p_1()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .when(self.sources.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p_2()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("找不到可以鏡像的螢幕或視窗，按「重新整理」再試一次。"),
+                )
+            })
+            .children(self.sources.iter().enumerate().map(|(i, src)| {
+                let id = src.id;
+                let selected = self.source == Some(id);
+                Button::new(("source", i))
+                    .label(src.label.clone())
+                    .w_full()
+                    .when(selected, |b| b.primary())
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.source = Some(id);
+                        cx.notify();
+                    }))
+            }));
+
+        let status = match &self.mirror {
+            MirrorPhase::Idle => "尚未開始鏡像".to_string(),
+            MirrorPhase::Starting => "等待電視準備…".to_string(),
+            MirrorPhase::Running {
+                width,
+                height,
+                fps,
+                audio,
+            } => {
+                let mut s = format!(
+                    "鏡像中：{width}×{height} @ {fps} FPS{}",
+                    if *audio { "，含聲音" } else { "" }
+                );
+                if let Some(st) = &self.mirror_stats {
+                    s.push_str(&format!(
+                        " · 實際 {:.0} FPS · {:.1} Mbps · 編碼 {:.1} ms",
+                        st.fps, st.mbps, st.encode_ms
+                    ));
+                    if st.dropped > 0 {
+                        s.push_str(&format!(" · 網路塞車丟了 {} 包", st.dropped));
+                    }
+                }
+                s
+            }
+        };
+
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_lg().child("選擇要鏡像的螢幕或視窗"))
+                    .child(
+                        Button::new("refresh-sources")
+                            .label("重新整理")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_sources();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(sources)
+            .child(row("解析度").children(RESOLUTIONS.iter().enumerate().map(
+                |(i, (name, _, _))| {
+                    Button::new(("res", i))
+                        .label(*name)
+                        .when(self.resolution == i, |b| b.primary())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resolution = i;
+                            cx.notify();
+                        }))
+                },
+            )))
+            .child(row("FPS").children(FPS_OPTIONS.iter().map(|&fps| {
+                Button::new(("fps", fps as usize))
+                    .label(fps.to_string())
+                    .when(self.fps == fps, |b| b.primary())
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.fps = fps;
+                        cx.notify();
+                    }))
+            })))
+            .child(
+                row("編碼").child(
+                    div()
+                        .text_sm()
+                        .child("H.264（HEVC 與顯示卡硬體編碼之後加入）"),
+                ),
+            )
+            .child(
+                row("碼率")
+                    .child(Slider::new(&self.bitrate).w(px(240.)))
+                    .child(div().text_sm().child(format!("{bitrate_mbps} Mbps"))),
+            )
+            .child(
+                row("聲音").child(
+                    Button::new("mirror-audio")
+                        .label(if self.with_audio {
+                            "傳送電腦聲音：開"
+                        } else {
+                            "傳送電腦聲音：關"
+                        })
+                        .when(self.with_audio, |b| b.primary())
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.with_audio = !this.with_audio;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(if busy {
+                        Button::new("mirror-toggle")
+                            .danger()
+                            .label("停止鏡像")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send(Command::StopMirror);
+                                cx.notify();
+                            }))
+                    } else {
+                        Button::new("mirror-toggle")
+                            .primary()
+                            .label("開始鏡像")
+                            .disabled(!connected || self.source.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_mirror(cx);
+                                cx.notify();
+                            }))
+                    })
+                    .child(div().text_sm().text_color(muted).child(status)),
+            )
+            .when(!connected, |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("先在左邊選一台電視並連線，再開始鏡像。"),
+                )
+            })
+    }
+
     fn render_cast(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -313,25 +674,7 @@ impl SenderApp {
         };
 
         v_flex()
-            .flex_1()
-            .h_full()
-            .p_4()
             .gap_4()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_lg().child("推流到電視"))
-                    .child(div().text_sm().text_color(muted).child(match &self.link {
-                        Link::Idle => "尚未連線".to_string(),
-                        Link::Connecting(n) => format!("正在連線「{n}」…"),
-                        Link::Connected(n) => {
-                            format!("已連線「{n}」 · {}", latency_label(self.latency_ms))
-                        }
-                    })),
-            )
-            .when_some(self.notice.clone(), |el, n| {
-                el.child(div().text_sm().text_color(theme.danger).child(n))
-            })
             .child(
                 v_flex()
                     .id("drop-zone")
@@ -440,11 +783,6 @@ impl SenderApp {
                     .child(div().pl_4().text_sm().child("音量"))
                     .child(Slider::new(&self.volume).w(px(180.)).disabled(!connected)),
             )
-            .child(
-                div().pt_4().text_xs().text_color(muted).child(
-                    "螢幕鏡像（全螢幕 / 指定視窗、解析度、FPS、編碼、碼率）將在第二階段加入。",
-                ),
-            )
     }
 }
 
@@ -457,7 +795,7 @@ impl Render for SenderApp {
             .bg(bg)
             .text_color(fg)
             .child(self.render_devices(cx))
-            .child(self.render_cast(cx))
+            .child(self.render_main(cx))
     }
 }
 
@@ -467,7 +805,7 @@ fn ext_of(p: &std::path::Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
-/// 連線狀態列的延遲文字。目前碼率要等第二階段的鏡像模式才有。
+/// 連線狀態列的延遲文字。
 fn latency_label(ms: Option<u32>) -> String {
     match ms {
         Some(ms) => format!("延遲 {ms} ms"),

@@ -7,7 +7,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod bridge;
+mod capture;
 mod crash;
 #[cfg(windows)]
 mod tray;
