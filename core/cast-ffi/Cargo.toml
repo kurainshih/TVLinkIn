@@ -1,7 +1,27 @@
 [package]
 name = "cast-ffi"
+description = "UniFFI bindings of the TVLinkIn core for the Android apps"
 version.workspace = true
 edition.workspace = true
 publish = false
+
 [lib]
-path = "src/lib.rs"
+crate-type = ["cdylib", "lib"]
+name = "cast_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+cast-core.workspace = true
+cast-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+uniffi = "0.33"
