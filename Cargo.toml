@@ -5,12 +5,19 @@ members = [
     "core/cast-core",
     "core/cast-ffi",
     "tools/cast-cli",
+    "apps/windows-sender",
+]
+# GPUI 編譯較久，預設只建置核心；發送端用 `cargo build -p windows-sender`。
+default-members = [
+    "core/cast-protocol",
+    "core/cast-core",
+    "core/cast-ffi",
+    "tools/cast-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-repository = "https://github.com/kurainshih/TVLinkIn"
 
 [workspace.dependencies]
 cast-protocol = { path = "core/cast-protocol" }

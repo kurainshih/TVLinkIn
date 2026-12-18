@@ -1,0 +1,24 @@
+[package]
+name = "windows-sender"
+description = "TVLinkIn Windows sender (pure Rust + GPUI)"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "tvlinkin"
+path = "src/main.rs"
+
+[dependencies]
+cast-core.workspace = true
+cast-protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+flume = "0.12"
+rfd = "0.18"
+# GPUI 仍在快速演進，依規格書 4.2 鎖定確切版本。
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "=1.0.0"
