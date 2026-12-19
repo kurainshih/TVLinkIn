@@ -128,7 +128,7 @@ jobs:
 
           - `TVLinkIn-*-windows-x64.exe`：Windows 發送端，直接執行。可推送影片，也可鏡像螢幕或視窗（含聲音）。
           - `TVLinkIn-*-android-tv.apk`：Android TV 接收端（Android 9 以上）。
-          - `TVLinkIn-*-android-phone.apk`：Android 手機發送端（Android 10 以上），可鏡像手機畫面和聲音。
+          - `TVLinkIn-*-android-phone.apk`：Android 手機發送端（Android 10 以上），可鏡像手機畫面和聲音，也可推送手機裡的影片。
           - `lancast-*`：開發用命令列工具，可模擬電視或從終端機投射。
 
           兩個 APK 都用 debug 簽章，需要側載安裝。

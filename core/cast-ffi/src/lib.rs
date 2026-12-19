@@ -37,7 +37,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 mod sender;
-pub use sender::{CastSender, ConnectedTv, MirrorRequest, SenderListener, TvDevice};
+pub use sender::{CastSender, ConnectedTv, MirrorRequest, PlaybackInfo, SenderListener, TvDevice};
 
 uniffi::setup_scaffolding!();
 
@@ -156,6 +156,33 @@ impl From<PlaybackAction> for RemoteCommand {
             PlaybackAction::SetVolume { volume } => Self::SetVolume {
                 volume: volume.min(100),
             },
+        }
+    }
+}
+
+impl From<RemoteCommand> for PlaybackAction {
+    fn from(c: RemoteCommand) -> Self {
+        match c {
+            RemoteCommand::Play => Self::Play,
+            RemoteCommand::Pause => Self::Pause,
+            RemoteCommand::Seek { position_ms } => Self::Seek { position_ms },
+            RemoteCommand::Stop => Self::Stop,
+            RemoteCommand::SetVolume { volume } => Self::SetVolume {
+                volume: volume.min(100),
+            },
+        }
+    }
+}
+
+impl From<PlaybackState> for PlayerState {
+    fn from(s: PlaybackState) -> Self {
+        match s {
+            PlaybackState::Idle => Self::Idle,
+            PlaybackState::Buffering => Self::Buffering,
+            PlaybackState::Playing => Self::Playing,
+            PlaybackState::Paused => Self::Paused,
+            PlaybackState::Ended => Self::Ended,
+            PlaybackState::Error => Self::Error,
         }
     }
 }

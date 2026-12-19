@@ -902,6 +902,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "cast-protocol",
+ "futures-util",
  "mdns-sd",
  "serde",
  "serde_json",
@@ -920,6 +921,7 @@ version = "0.2.0"
 dependencies = [
  "cast-core",
  "cast-protocol",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

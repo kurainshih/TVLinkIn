@@ -857,6 +857,20 @@ fn request_mirror(
         ));
         return MirrorState::Idle;
     };
+    let mut settings = settings;
+    let mut size_note = None;
+    let tv_hevc = a
+        .device
+        .txt
+        .codecs
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("hevc"));
+    // 4K 要 HEVC；電視不支援時降到 1440p。
+    if settings.max_width > 2560 && !(settings.hevc && tv_hevc) {
+        settings.max_width = 2560;
+        settings.max_height = 1440;
+        size_note = Some("4K 需要 HEVC，這次改用 1440p".to_string());
+    }
     let (width, height) = fit_size(src_w, src_h, settings.max_width, settings.max_height);
     let config = VideoConfig {
         width,
@@ -896,10 +910,11 @@ fn request_mirror(
             return MirrorState::Idle;
         }
     };
-    let note = match (note, audio_note) {
-        (Some(v), Some(au)) => Some(format!("{v}；{au}")),
-        (v, au) => v.or(au),
-    };
+    let notes: Vec<String> = [size_note, note, audio_note]
+        .into_iter()
+        .flatten()
+        .collect();
+    let note = (!notes.is_empty()).then(|| notes.join("；"));
     a.handle.send(ControlMessage::StartMirror {
         width,
         height,

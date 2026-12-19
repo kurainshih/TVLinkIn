@@ -102,3 +102,52 @@ async fn rejects_directories() {
     assert!(server.register(dir.path()).is_err());
     assert!(server.register(dir.path().join("missing.mp4")).is_err());
 }
+
+#[tokio::test]
+async fn serves_an_already_open_file() {
+    let server = MediaServer::start("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let file = sample_file(".tmp");
+    let open = std::fs::File::open(file.path()).unwrap();
+    // 檔名決定副檔名；路徑本身不必存在。
+    let entry = server.register_open(open, "假期影片.MKV").unwrap();
+    assert!(entry.path.ends_with(".mkv"), "{}", entry.path);
+    assert_eq!(entry.file_name, "假期影片.MKV");
+    assert_eq!(entry.size, 1000);
+    let expected: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+
+    let (head, body) = http(server.port(), "GET", &entry.path, "").await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-type: video/x-matroska"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert_eq!(body, expected);
+
+    // 兩個區段同時讀，結果不互相干擾。
+    let (a, b) = tokio::join!(
+        http(
+            server.port(),
+            "GET",
+            &entry.path,
+            "Range: bytes=100-199\r\n"
+        ),
+        http(server.port(), "GET", &entry.path, "Range: bytes=-50\r\n"),
+    );
+    assert!(a.0.starts_with("http/1.1 206"), "{}", a.0);
+    assert!(a.0.contains("content-range: bytes 100-199/1000"), "{}", a.0);
+    assert_eq!(a.1, expected[100..200]);
+    assert!(b.0.contains("content-range: bytes 950-999/1000"), "{}", b.0);
+    assert_eq!(b.1, expected[950..]);
+
+    let (head, body) = http(server.port(), "HEAD", &entry.path, "").await;
+    assert!(head.contains("content-length: 1000"), "{head}");
+    assert!(body.is_empty());
+
+    let (head, _) = http(server.port(), "GET", &entry.path, "Range: bytes=5000-\r\n").await;
+    assert!(head.starts_with("http/1.1 416"), "{head}");
+    assert!(head.contains("content-range: bytes */1000"), "{head}");
+
+    assert!(server.unregister(&entry.token));
+    let (head, _) = http(server.port(), "GET", &entry.path, "").await;
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+}

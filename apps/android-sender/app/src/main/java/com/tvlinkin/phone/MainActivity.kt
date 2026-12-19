@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -31,6 +32,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -38,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import uniffi.cast_ffi.PlayerState
 import uniffi.cast_ffi.TvDevice
 
 /** 手機發送端主畫面（規格書 Phase 3）。 */
@@ -61,6 +65,22 @@ class MainActivity : ComponentActivity() {
         } else {
             CastController.showMessage("沒有允許螢幕錄製，所以沒有開始投射。")
         }
+    }
+
+    /** 先選影片，選完再問要不要加字幕。 */
+    private var pickedVideo: Uri? = null
+    private val askSubtitle = mutableStateOf(false)
+
+    private val videoPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pickedVideo = uri
+            askSubtitle.value = true
+        }
+    }
+
+    private val subtitlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        pickedVideo?.let { CastController.castVideo(it, uri) }
+        pickedVideo = null
     }
 
     private val permissionLauncher = registerForActivityResult(
@@ -77,7 +97,24 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val state by CastController.state.collectAsStateWithLifecycle()
-                    PhoneScreen(state, onStartMirror = ::startMirror)
+                    PhoneScreen(
+                        state,
+                        onStartMirror = ::startMirror,
+                        onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
+                    )
+                    if (askSubtitle.value) {
+                        SubtitleDialog(
+                            onPick = {
+                                askSubtitle.value = false
+                                subtitlePicker.launch(arrayOf("application/x-subrip", "text/*", "application/octet-stream"))
+                            },
+                            onSkip = {
+                                askSubtitle.value = false
+                                pickedVideo?.let { CastController.castVideo(it, null) }
+                                pickedVideo = null
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -108,7 +145,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PhoneScreen(state: UiState, onStartMirror: () -> Unit) {
+private fun PhoneScreen(state: UiState, onStartMirror: () -> Unit, onPickVideo: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -117,7 +154,7 @@ private fun PhoneScreen(state: UiState, onStartMirror: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("TVLinkIn", fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Text("把手機畫面投到電視", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("把手機畫面或影片投到電視", color = MaterialTheme.colorScheme.onSurfaceVariant)
 
         state.message?.let { msg ->
             Card(modifier = Modifier.fillMaxWidth()) {
@@ -132,7 +169,7 @@ private fun PhoneScreen(state: UiState, onStartMirror: () -> Unit) {
             Link.Idle -> DeviceList(state)
             is Link.Connecting -> Busy("正在連線到 ${link.name}…（電視上可能會要你按允許）", cancel = false)
             is Link.Reconnecting -> Busy("和 ${link.tv.deviceName} 的連線中斷，正在重新連線…", cancel = true)
-            is Link.Connected -> ConnectedPanel(state, link, onStartMirror)
+            is Link.Connected -> ConnectedPanel(state, link, onStartMirror, onPickVideo)
         }
     }
 
@@ -201,7 +238,12 @@ private fun Busy(text: String, cancel: Boolean) {
 }
 
 @Composable
-private fun ConnectedPanel(state: UiState, link: Link.Connected, onStartMirror: () -> Unit) {
+private fun ConnectedPanel(
+    state: UiState,
+    link: Link.Connected,
+    onStartMirror: () -> Unit,
+    onPickVideo: () -> Unit,
+) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text("已連線", color = MaterialTheme.colorScheme.primary)
@@ -220,9 +262,12 @@ private fun ConnectedPanel(state: UiState, link: Link.Connected, onStartMirror: 
         Button(onClick = { CastController.hooks?.stop(null) }, modifier = Modifier.fillMaxWidth()) {
             Text("停止投射")
         }
+    } else if (state.playback != null) {
+        RemotePanel(state.playback)
     } else {
         MirrorOptionsPanel()
         Button(onClick = onStartMirror, modifier = Modifier.fillMaxWidth()) { Text("開始投射手機畫面") }
+        OutlinedButton(onClick = onPickVideo, modifier = Modifier.fillMaxWidth()) { Text("播放手機裡的影片") }
     }
     OutlinedButton(onClick = CastController::disconnect, modifier = Modifier.fillMaxWidth()) {
         Text("中斷連線")
@@ -284,6 +329,80 @@ private fun MirrorOptionsPanel() {
             )
         }
     }
+}
+
+/** 推送影片時的遙控器：播放 / 暫停、進度、音量、停止。 */
+@Composable
+private fun RemotePanel(p: Playback) {
+    Text(p.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+    Text(
+        when (p.state) {
+            PlayerState.BUFFERING -> "電視正在載入…"
+            PlayerState.PLAYING -> "播放中"
+            PlayerState.PAUSED -> "已暫停"
+            PlayerState.ENDED -> "播完了"
+            PlayerState.ERROR -> "電視無法播放這個檔案"
+            PlayerState.IDLE -> "等待電視開始播放"
+        },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    val duration = p.durationMs ?: 0L
+    // 拖動時先顯示手指位置，放開才送出跳轉。
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    if (duration > 0) {
+        val shown = dragging ?: (p.positionMs.toFloat() / duration).coerceIn(0f, 1f)
+        Slider(
+            value = shown,
+            onValueChange = { dragging = it },
+            onValueChangeFinished = {
+                dragging?.let { CastController.seek((it * duration).toLong()) }
+                dragging = null
+            },
+        )
+        Text(
+            "${formatTime((shown * duration).toLong())} / ${formatTime(duration)}",
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { CastController.seek(p.positionMs - 10_000) }) { Text("倒退 10 秒") }
+        if (p.state == PlayerState.PLAYING) {
+            Button(onClick = CastController::pause) { Text("暫停") }
+        } else {
+            Button(onClick = CastController::play) { Text("播放") }
+        }
+        OutlinedButton(onClick = { CastController.seek(p.positionMs + 10_000) }) { Text("快轉 10 秒") }
+    }
+    var volume by remember { mutableFloatStateOf(p.volume.toFloat()) }
+    Text("音量 ${volume.toInt()}", fontWeight = FontWeight.SemiBold)
+    Slider(
+        value = volume,
+        onValueChange = { volume = it },
+        onValueChangeFinished = { CastController.setVolume(volume.toInt()) },
+        valueRange = 0f..100f,
+    )
+    Button(onClick = CastController::stopCast, modifier = Modifier.fillMaxWidth()) { Text("停止播放") }
+}
+
+private fun formatTime(ms: Long): String {
+    val s = (ms / 1000).coerceAtLeast(0)
+    return if (s >= 3600) {
+        "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60)
+    } else {
+        "%d:%02d".format(s / 60, s % 60)
+    }
+}
+
+@Composable
+private fun SubtitleDialog(onPick: () -> Unit, onSkip: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onSkip,
+        title = { Text("要加字幕嗎？") },
+        text = { Text("可以選一個 .srt、.ass 或 .vtt 字幕檔一起播放。") },
+        confirmButton = { TextButton(onClick = onPick) { Text("選字幕") } },
+        dismissButton = { TextButton(onClick = onSkip) { Text("不用") } },
+    )
 }
 
 @Composable

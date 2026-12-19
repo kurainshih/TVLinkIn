@@ -2,7 +2,9 @@ package com.tvlinkin.phone
 
 import android.content.Context
 import android.media.MediaCodecList
+import android.net.Uri
 import android.net.wifi.WifiManager
+import android.provider.OpenableColumns
 import android.util.Log
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -14,6 +16,9 @@ import kotlinx.coroutines.flow.update
 import uniffi.cast_ffi.CastException
 import uniffi.cast_ffi.CastSender
 import uniffi.cast_ffi.ConnectedTv
+import uniffi.cast_ffi.PlaybackInfo
+import uniffi.cast_ffi.PlayerState
+import uniffi.cast_ffi.RemoteCommand
 import uniffi.cast_ffi.SenderListener
 import uniffi.cast_ffi.TvDevice
 
@@ -25,6 +30,15 @@ sealed interface Link {
     data class Reconnecting(val tv: ConnectedTv, val codecs: List<String>) : Link
 }
 
+/** 推送到電視的影片（規格書 3.3 模式 B），手機當遙控器。 */
+data class Playback(
+    val title: String,
+    val state: PlayerState = PlayerState.BUFFERING,
+    val positionMs: Long = 0,
+    val durationMs: Long? = null,
+    val volume: Int = 100,
+)
+
 /** 電視要求輸入 PIN。 */
 data class PinPrompt(val attemptsLeft: Int, val retry: Boolean)
 
@@ -35,6 +49,7 @@ data class UiState(
     val pin: PinPrompt? = null,
     val mirroring: Boolean = false,
     val bitrateBps: Long = 0,
+    val playback: Playback? = null,
     val message: String? = null,
 )
 
@@ -121,7 +136,10 @@ object CastController : SenderListener {
             try {
                 val tv = sender().connect(address, tvId?.let { settings.token(it) })
                 settings.setToken(tv.deviceId, tv.token)
-                val known = _state.value.devices.firstOrNull { it.deviceId == tv.deviceId }?.codecs ?: codecs
+                // 握手時電視就會說它支援哪些格式；舊版電視沒說時才用掃描結果。
+                val known = tv.codecs.ifEmpty {
+                    _state.value.devices.firstOrNull { it.deviceId == tv.deviceId }?.codecs ?: codecs
+                }
                 _state.update { it.copy(link = Link.Connected(tv, known), pin = null) }
             } catch (e: CastException) {
                 Log.w(TAG, "connect failed", e)
@@ -133,7 +151,64 @@ object CastController : SenderListener {
     fun disconnect() {
         hooks?.stop(null)
         worker.execute { sender().disconnect() }
-        _state.update { it.copy(link = Link.Idle, mirroring = false) }
+        _state.update { it.copy(link = Link.Idle, mirroring = false, playback = null) }
+    }
+
+    // ---- 推送影片 ----
+
+    /** 把手機上的影片（和選用的字幕）推到電視播放。 */
+    fun castVideo(video: Uri, subtitle: Uri?) {
+        if (_state.value.mirroring) hooks?.stop(null)
+        worker.execute {
+            val resolver = app.contentResolver
+            val name = displayName(video) ?: "影片.mp4"
+            try {
+                // 兩個檔案都開好才交出去；detachFd 之後由 Rust 核心負責關閉。
+                val videoPfd = resolver.openFileDescriptor(video, "r")
+                    ?: throw IllegalStateException("cannot open video")
+                val subPfd = try {
+                    subtitle?.let { resolver.openFileDescriptor(it, "r") }
+                } catch (e: Exception) {
+                    videoPfd.close()
+                    throw e
+                }
+                val subName = subtitle?.let { displayName(it) ?: "字幕.srt" }
+                sender().castFile(videoPfd.detachFd(), name, subPfd?.detachFd(), subName, 0uL)
+                _state.update { it.copy(playback = Playback(title = name), message = null) }
+            } catch (e: Exception) {
+                Log.w(TAG, "cast failed", e)
+                _state.update { it.copy(message = "無法推送這個檔案（${e.message}）。") }
+            }
+        }
+    }
+
+    fun play() = command(RemoteCommand.Play)
+    fun pause() = command(RemoteCommand.Pause)
+    fun seek(positionMs: Long) {
+        _state.update { s -> s.copy(playback = s.playback?.copy(positionMs = positionMs)) }
+        command(RemoteCommand.Seek(positionMs.coerceAtLeast(0).toULong()))
+    }
+    fun setVolume(volume: Int) {
+        _state.update { s -> s.copy(playback = s.playback?.copy(volume = volume)) }
+        command(RemoteCommand.SetVolume(volume.coerceIn(0, 100).toUByte()))
+    }
+
+    /** 停止播放，電視回到待機畫面。 */
+    fun stopCast() {
+        _state.update { it.copy(playback = null) }
+        worker.execute { sender().stopCast() }
+    }
+
+    private fun command(cmd: RemoteCommand) {
+        worker.execute { sender().sendCommand(cmd) }
+    }
+
+    private fun displayName(uri: Uri): String? = try {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    } catch (e: Exception) {
+        null
     }
 
     fun submitPin(pin: String?) {
@@ -162,7 +237,8 @@ object CastController : SenderListener {
     // ---- 給 MirrorService ----
 
     internal fun setMirroring(on: Boolean, bitrateBps: Long = 0) =
-        _state.update { it.copy(mirroring = on, bitrateBps = bitrateBps) }
+        // 電視開始鏡像時會停掉正在播的影片。
+        _state.update { it.copy(mirroring = on, bitrateBps = bitrateBps, playback = if (on) null else it.playback) }
 
     internal fun showMessage(text: String) = _state.update { it.copy(message = text) }
 
@@ -216,6 +292,20 @@ object CastController : SenderListener {
         MirrorService.refreshNotification(app)
     }
 
+    override fun onPlaybackStatus(info: PlaybackInfo) {
+        _state.update { s ->
+            val p = s.playback ?: return@update s
+            s.copy(
+                playback = p.copy(
+                    state = info.state,
+                    positionMs = info.positionMs.toLong(),
+                    durationMs = info.durationMs?.toLong(),
+                    volume = info.volume.toInt(),
+                ),
+            )
+        }
+    }
+
     override fun onMirrorStop(reason: String) {
         hooks?.stop(mirrorStopText(reason))
     }
@@ -223,7 +313,13 @@ object CastController : SenderListener {
     override fun onDisconnected(reason: String) {
         hooks?.stop(null)
         _state.update {
-            it.copy(link = Link.Idle, mirroring = false, pin = null, message = "和電視的連線中斷了（$reason）。")
+            it.copy(
+                link = Link.Idle,
+                mirroring = false,
+                playback = null,
+                pin = null,
+                message = "和電視的連線中斷了（$reason）。",
+            )
         }
     }
 

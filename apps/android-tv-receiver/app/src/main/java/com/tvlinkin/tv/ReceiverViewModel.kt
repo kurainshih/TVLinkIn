@@ -289,6 +289,8 @@ class ReceiverViewModel(app: Application) : AndroidViewModel(app), ReceiverListe
     // ---- 內部 ----
 
     private fun play(request: CastRequest) {
+        // 推送影片時結束鏡像，並告訴發送端停止編碼。
+        if (mirrorPlayer != null) stopMirror()
         val item = MediaItem.Builder()
             .setUri(request.url)
             .setMediaMetadata(
