@@ -22,8 +22,8 @@ android {
         versionCode = 2
         versionName = "0.2.0"
         ndk {
-            // 規格書 6：只打包必要 ABI
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // 規格書 6：手機只打包 arm64-v8a（Android 10 以上的手機幾乎都是 64 位元）
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -57,7 +57,7 @@ val buildRust by tasks.registering(Exec::class) {
     workingDir = rustRoot
     commandLine(
         "cargo", "ndk",
-        "-t", "arm64-v8a", "-t", "armeabi-v7a",
+        "-t", "arm64-v8a",
         "--platform", "29",
         "-o", rustJniDir.get().asFile.absolutePath,
         "build", "--release", "-p", "cast-ffi",

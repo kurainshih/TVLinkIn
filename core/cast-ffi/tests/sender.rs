@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use cast_core::control::{read_message, write_message};
 use cast_ffi::{
-    CastReceiver, CastRequest, CastSender, MirrorConfig, MirrorRequest, PairingMode,
-    ReceiverConfig, ReceiverListener, RemoteCommand, SenderInfo, SenderListener, TrustedSender,
-    TvDevice,
+    CastReceiver, CastRequest, CastSender, MirrorConfig, MirrorRequest, PairingMode, PlaybackInfo,
+    PlayerState, ReceiverConfig, ReceiverListener, RemoteCommand, SenderInfo, SenderListener,
+    TrustedSender, TvDevice,
 };
 use cast_protocol::control::{ControlMessage, PeerInfo};
 
@@ -17,6 +17,8 @@ enum Tv {
     Connected,
     MirrorStart(MirrorConfig),
     MirrorStop(String),
+    Cast(CastRequest),
+    Remote(RemoteCommand),
     Other,
 }
 
@@ -42,8 +44,12 @@ impl ReceiverListener for TvRec {
     fn on_connected(&self, _: SenderInfo) {
         self.send(Tv::Connected)
     }
-    fn on_cast_media(&self, _: CastRequest) {}
-    fn on_remote_command(&self, _: RemoteCommand) {}
+    fn on_cast_media(&self, request: CastRequest) {
+        self.send(Tv::Cast(request))
+    }
+    fn on_remote_command(&self, command: RemoteCommand) {
+        self.send(Tv::Remote(command))
+    }
     fn on_mirror_start(&self, config: MirrorConfig) {
         self.send(Tv::MirrorStart(config))
     }
@@ -61,6 +67,7 @@ enum Phone {
     Reconnected,
     MirrorStop,
     Disconnected,
+    Playback(PlaybackInfo),
 }
 
 struct PhoneRec {
@@ -95,6 +102,9 @@ impl SenderListener for PhoneRec {
     }
     fn on_disconnected(&self, _: String) {
         let _ = self.events.lock().unwrap().send(Phone::Disconnected);
+    }
+    fn on_playback_status(&self, info: PlaybackInfo) {
+        let _ = self.events.lock().unwrap().send(Phone::Playback(info));
     }
 }
 
@@ -168,6 +178,7 @@ fn phone_pairs_with_pin_and_mirrors() {
     pin_tx.send(pin).unwrap();
     let tv = connecting.join().unwrap().unwrap();
     assert_eq!(tv.device_name, "客廳電視");
+    assert_eq!(tv.codecs, ["h264"]);
     let token = tv.token.clone().unwrap();
     let Tv::Paired(paired) = wait(&tv_rx, |e| matches!(e, Tv::Paired(_))) else {
         unreachable!()
@@ -288,4 +299,115 @@ fn phone_reconnects_and_resumes_mirror() {
     let _keep = rt.block_on(fake).unwrap();
     assert!(sender.is_connected());
     sender.disconnect();
+}
+
+/// 用原始 HTTP/1.1 抓網址，回傳（小寫的標頭, 本文）。
+fn http_get(url: &str, extra: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let port = host.rsplit(':').next().unwrap();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n"
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    (
+        String::from_utf8_lossy(&buf[..split]).to_lowercase(),
+        buf[split + 4..].to_vec(),
+    )
+}
+
+/// 手機推送本機影片：電視收到網址、抓得到檔案，遙控指令與播放進度雙向傳遞。
+#[cfg(unix)]
+#[test]
+fn phone_casts_a_local_video() {
+    use std::io::Write;
+    use std::os::fd::IntoRawFd;
+
+    let (tv_tx, tv_rx) = mpsc::channel();
+    let receiver = CastReceiver::new(
+        ReceiverConfig {
+            device_id: "tv-2".into(),
+            device_name: "臥室電視".into(),
+            codecs: vec!["h264".into()],
+            max_res: "1920x1080@60".into(),
+            control_port: 0,
+            advertise: false,
+            pairing_mode: PairingMode::Pin,
+            trusted_senders: vec![],
+        },
+        Arc::new(TvRec(Mutex::new(tv_tx))),
+    )
+    .unwrap();
+    let addr = format!("127.0.0.1:{}", receiver.control_port());
+    let (sender, phone_rx, pin_tx) = phone();
+    let connecting = {
+        let sender = sender.clone();
+        std::thread::spawn(move || sender.connect(addr, None))
+    };
+    let Tv::Pin(pin) = wait(&tv_rx, |e| matches!(e, Tv::Pin(_))) else {
+        unreachable!()
+    };
+    pin_tx.send(pin).unwrap();
+    connecting.join().unwrap().unwrap();
+
+    let data: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+    let mut video = tempfile::tempfile().unwrap();
+    video.write_all(&data).unwrap();
+    let mut sub = tempfile::tempfile().unwrap();
+    sub.write_all(b"1\n00:00:01,000 --> 00:00:02,000\nhi\n")
+        .unwrap();
+    sender
+        .cast_file(
+            video.into_raw_fd(),
+            "海邊.mp4".into(),
+            Some(sub.into_raw_fd()),
+            Some("海邊.srt".into()),
+            1_500,
+        )
+        .unwrap();
+    let Tv::Cast(req) = wait(&tv_rx, |e| matches!(e, Tv::Cast(_))) else {
+        unreachable!()
+    };
+    assert_eq!(req.title, "海邊.mp4");
+    assert_eq!(req.start_position_ms, 1_500);
+    assert!(req.url.ends_with(".mp4"), "{}", req.url);
+    let (head, body) = http_get(&req.url, "Range: bytes=1000-1999\r\n");
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert_eq!(body, data[1000..2000]);
+    let sub_url = req.subtitle_url.unwrap();
+    assert!(sub_url.ends_with(".srt"));
+    let (head, body) = http_get(&sub_url, "");
+    assert!(head.contains("application/x-subrip"), "{head}");
+    assert!(body.starts_with(b"1\n"));
+
+    assert!(sender.send_command(RemoteCommand::Seek { position_ms: 9_000 }));
+    let Tv::Remote(cmd) = wait(&tv_rx, |e| matches!(e, Tv::Remote(_))) else {
+        unreachable!()
+    };
+    assert_eq!(cmd, RemoteCommand::Seek { position_ms: 9_000 });
+
+    receiver.report_status(PlayerState::Playing, 9_000, Some(60_000), 70);
+    let Phone::Playback(info) = wait(&phone_rx, |e| matches!(e, Phone::Playback(_))) else {
+        unreachable!()
+    };
+    assert_eq!(info.state, PlayerState::Playing);
+    assert_eq!(
+        (info.position_ms, info.duration_ms, info.volume),
+        (9_000, Some(60_000), 70)
+    );
+
+    // 停止後網址就失效。
+    sender.stop_cast();
+    let Tv::Remote(cmd) = wait(&tv_rx, |e| matches!(e, Tv::Remote(_))) else {
+        unreachable!()
+    };
+    assert_eq!(cmd, RemoteCommand::Stop);
+    let (head, _) = http_get(&req.url, "");
+    assert!(head.starts_with("http/1.1 404"), "{head}");
 }

@@ -3,6 +3,8 @@
 //! Android 用 MediaProjection + MediaCodec 硬體編碼，把編好的 H.264 / HEVC 封包和
 //! 16-bit PCM 交給 [`CastSender`]；這裡負責探索電視、配對（允許或 PIN）、
 //! 控制通道、媒體通道、動態碼率，以及斷線後自動重連並恢復鏡像（規格書 Phase 4）。
+//! 也可以推送手機上的影片（規格書 3.3 模式 B）：核心開內網 HTTP 伺服器，電視用 ExoPlayer 播放，
+//! 手機變成遙控器。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -17,6 +19,7 @@ use cast_core::control::{
 };
 use cast_core::discovery::{Browser, DiscoveryEvent};
 use cast_core::media::MediaPacket;
+use cast_core::media_server::MediaServer;
 use cast_core::mirror::{MediaSink, SendOutcome};
 use cast_protocol::control::{AudioCodec, AudioFormat, ControlMessage, PeerInfo, VideoCodec};
 use cast_protocol::media::{StreamType, FLAG_CODEC_CONFIG, FLAG_KEYFRAME};
@@ -24,7 +27,7 @@ use cast_protocol::PROTOCOL_VERSION;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::CastError;
+use crate::{CastError, PlayerState, RemoteCommand};
 
 /// 等電視準備好媒體埠的時間上限。
 const MIRROR_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,6 +56,8 @@ pub struct ConnectedTv {
     pub device_name: String,
     /// 電視發的配對 Token，請保存下來，下次連線帶上就不必再確認。
     pub token: Option<String>,
+    /// 電視在握手時宣告支援的格式（手動輸入位址、沒有掃描結果時也拿得到）。
+    pub codecs: Vec<String>,
 }
 
 /// 鏡像參數。
@@ -70,6 +75,16 @@ pub struct MirrorRequest {
     /// `audio/raw`（交錯 16-bit PCM，預設）或 `audio/opus`（每次 `send_audio` 一個 Opus 封包，
     /// 電視要宣告支援 `opus`）。
     pub audio_mime: Option<String>,
+}
+
+/// 電視回報的影片播放狀態。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PlaybackInfo {
+    pub state: PlayerState,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+    /// 0..=100
+    pub volume: u8,
 }
 
 /// 由 Kotlin 實作的事件回呼，都在背景執行緒呼叫。
@@ -92,6 +107,8 @@ pub trait SenderListener: Send + Sync {
     fn on_mirror_stop(&self, reason: String);
     /// 連線結束且無法重連。
     fn on_disconnected(&self, reason: String);
+    /// 推送影片時，電視回報的播放進度（大約每秒一次）。
+    fn on_playback_status(&self, info: PlaybackInfo);
 }
 
 #[derive(Clone)]
@@ -111,6 +128,8 @@ struct Inner {
     ready: Option<oneshot::Sender<u16>>,
     bitrate: Option<BitrateController>,
     discovery: Option<Browser>,
+    /// 推送影片用的 HTTP 伺服器，第一次推送時才啟動。
+    media: Option<MediaServer>,
 }
 
 /// 手機發送端核心。
@@ -229,6 +248,7 @@ impl CastSender {
         let tv = ConnectedTv {
             device_id: session.peer().device_id.clone(),
             device_name: session.peer().device_name.clone(),
+            codecs: session.peer().codecs.clone(),
             token: session.token().map(str::to_string),
         };
         let mut inner = self.lock();
@@ -311,6 +331,89 @@ impl CastSender {
         inner.target = None;
     }
 
+    /// 把手機上的影片推到電視播放（會阻塞一下，請在背景執行緒呼叫）。
+    ///
+    /// `video_fd` 是已開好的檔案描述元（Kotlin 用 `ParcelFileDescriptor.detachFd()`），
+    /// 交給這裡之後由核心負責關閉，呼叫端不要再用。字幕同理，名稱用來判斷格式（.srt / .ass / .vtt）。
+    /// 推送前請先停止鏡像。
+    pub fn cast_file(
+        &self,
+        video_fd: i32,
+        video_name: String,
+        subtitle_fd: Option<i32>,
+        subtitle_name: Option<String>,
+        start_position_ms: u64,
+    ) -> Result<(), CastError> {
+        // 先接手所有描述元，任何一步失敗都會關掉。
+        let video = take_fd(video_fd)?;
+        let subtitle = subtitle_fd.map(take_fd).transpose()?;
+        let (session, peer_ip) = {
+            let inner = self.lock();
+            match (&inner.session, &inner.target) {
+                (Some(s), Some(t)) => (s.clone(), t.addr.ip()),
+                _ => {
+                    return Err(CastError::Network {
+                        detail: "not connected".into(),
+                    })
+                }
+            }
+        };
+        let host = cast_core::net::local_ip_for(peer_ip).map_err(crate::net_err)?;
+        let mut inner = self.lock();
+        if inner.media.is_none() {
+            let server = self
+                .runtime
+                .block_on(MediaServer::start("0.0.0.0:0".parse().expect("valid addr")))
+                .map_err(crate::net_err)?;
+            inner.media = Some(server);
+        }
+        let server = inner.media.as_ref().expect("just started");
+        // 上一部影片不再提供。
+        server.clear();
+        let video = server
+            .register_open(video, &video_name)
+            .map_err(crate::net_err)?;
+        let subtitle = match (subtitle, subtitle_name) {
+            (Some(f), name) => Some(
+                server
+                    .register_open(f, name.as_deref().unwrap_or("subtitle.srt"))
+                    .map_err(crate::net_err)?,
+            ),
+            (None, _) => None,
+        };
+        session.send(ControlMessage::CastMedia {
+            url: video.url(host, server.port()),
+            subtitle_url: subtitle.map(|s| s.url(host, server.port())),
+            title: video_name,
+            duration_ms: None,
+            start_position_ms,
+        });
+        Ok(())
+    }
+
+    /// 遙控正在播放的影片。回傳 `false` 表示沒有連線。
+    pub fn send_command(&self, command: RemoteCommand) -> bool {
+        let inner = self.lock();
+        let Some(s) = &inner.session else {
+            return false;
+        };
+        s.send(ControlMessage::PlaybackCtrl(command.into()));
+        true
+    }
+
+    /// 停止播放，並且不再提供影片檔。
+    pub fn stop_cast(&self) {
+        let inner = self.lock();
+        if let Some(s) = &inner.session {
+            s.send(ControlMessage::PlaybackCtrl(
+                cast_protocol::control::PlaybackAction::Stop,
+            ));
+        }
+        if let Some(m) = &inner.media {
+            m.clear();
+        }
+    }
+
     pub fn is_connected(&self) -> bool {
         self.lock().session.as_ref().is_some_and(|s| !s.is_closed())
     }
@@ -364,7 +467,30 @@ fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 接手 Kotlin 交來的檔案描述元。
+#[cfg(unix)]
+fn take_fd(fd: i32) -> Result<std::fs::File, CastError> {
+    use std::os::fd::FromRawFd;
+    if fd < 0 {
+        return Err(CastError::Network {
+            detail: format!("invalid file descriptor {fd}"),
+        });
+    }
+    // SAFETY: 呼叫端（detachFd）把這個描述元的所有權交給我們，之後不會再使用或關閉它。
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn take_fd(_fd: i32) -> Result<std::fs::File, CastError> {
+    Err(CastError::Network {
+        detail: "file descriptors are only supported on Android".into(),
+    })
+}
+
 fn close_link(inner: &mut Inner) {
+    if let Some(m) = &inner.media {
+        m.clear();
+    }
     inner.sink = None;
     inner.mirror = None;
     inner.bitrate = None;
@@ -461,6 +587,17 @@ async fn session_loop(
                     listener.on_mirror_stop(reason.unwrap_or_else(|| "stopped on TV".into()));
                 }
             }
+            Some(SessionEvent::Message(ControlMessage::PlaybackStatus {
+                state,
+                position_ms,
+                duration_ms,
+                volume,
+            })) => listener.on_playback_status(PlaybackInfo {
+                state: state.into(),
+                position_ms,
+                duration_ms,
+                volume: volume.min(100),
+            }),
             Some(SessionEvent::Message(other)) => tracing::debug!(?other, "ignored"),
             Some(SessionEvent::Closed(reason)) => break reason,
             None => break CloseReason::Local,

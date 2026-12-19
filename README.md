@@ -94,7 +94,7 @@ cd apps/android-sender
 - [x] H.264 編碼（OpenH264 軟體編碼）
 - [x] Android TV：MediaCodec 低延遲硬體解碼、AudioTrack 播放、返回鍵結束鏡像
 - [x] 顯示卡硬體編碼（NVENC / Quick Sync / AMF，經 Media Foundation），不能用時自動改用 OpenH264
-- [x] HEVC（顯示卡與電視都支援時可選）
+- [x] HEVC（顯示卡與電視都支援時可選），選 HEVC 時可鏡像 4K
 - [x] Opus 聲音壓縮（可在「聲音格式」選 Opus，約 128 kbps；預設仍是延遲最低的 PCM，電視不支援時自動改回 PCM）
 
 ## 第三階段進度
@@ -104,6 +104,7 @@ cd apps/android-sender
 - [x] 擷取手機正在播放的聲音（AudioPlaybackCapture）
 - [x] 旋轉手機時自動換方向、通知列可以停止投射
 - [x] 聲音可選 Opus 壓縮（手機和電視都支援時）
+- [x] 推送手機裡的影片（可加字幕），手機當遙控器：播放、暫停、跳轉、音量
 
 ## 第四階段進度
 

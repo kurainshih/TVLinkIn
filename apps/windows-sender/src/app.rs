@@ -23,7 +23,10 @@ const RESOLUTIONS: &[(&str, u32, u32)] = &[
     ("720p", 1280, 720),
     ("1080p", 1920, 1080),
     ("1440p", 2560, 1440),
+    ("4K", 3840, 2160),
 ];
+/// 4K 只能搭配顯示卡 HEVC 編碼（規格書 6：可選 4K@30/60 HEVC）。
+const RES_4K: usize = 3;
 const FPS_OPTIONS: &[u32] = &[30, 60];
 const DEFAULT_BITRATE_MBPS: f32 = 8.;
 
@@ -131,7 +134,7 @@ impl SenderApp {
         let bitrate = cx.new(|_| {
             SliderState::new()
                 .min(2.)
-                .max(30.)
+                .max(50.)
                 .step(1.)
                 .default_value(DEFAULT_BITRATE_MBPS)
         });
@@ -789,9 +792,13 @@ impl SenderApp {
                     Button::new(("res", i))
                         .label(*name)
                         .when(self.resolution == i, |b| b.primary())
-                        .disabled(busy)
+                        .disabled(busy || (i == RES_4K && self.hw_hevc.is_none()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.resolution = i;
+                            if i == RES_4K {
+                                this.hevc = true;
+                                this.hardware = true;
+                            }
                             cx.notify();
                         }))
                 },
@@ -815,6 +822,7 @@ impl SenderApp {
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hevc = false;
+                                this.resolution = this.resolution.min(RES_4K - 1);
                                 cx.notify();
                             })),
                     )
@@ -858,6 +866,7 @@ impl SenderApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hardware = false;
                                 this.hevc = false;
+                                this.resolution = this.resolution.min(RES_4K - 1);
                                 cx.notify();
                             })),
                     )
